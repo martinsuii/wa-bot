@@ -18,7 +18,20 @@ const translations = {
     langSet: (code, name) => `Language set to *${name}* (${code}) for this group.`,
     langUnknown: (code) => `Unknown language code "${code}". Use one of: en, cs, es, de, fr, pt, ru, id.`,
     notAdmin: 'Only group admins can use this command.',
-    noMention: 'Please mention at least one user.',
+    helpPublicExtra: '?rules - Show the group rules',
+    helpAdminExtra: '?set-warndecay <days> - Auto-expire warnings (0 = never)\n?set-rules <text> - Set group rules\n?rules - Show group rules\n?admins - List group admins\n?resetwarnings @user - Clear all warnings for a user\n?unban all - Clear the ban list for this group',
+    rulesTitle: (rules) => `📜 *Group Rules*\n\n${rules}`,
+    rulesEmpty: 'No rules have been set for this group.',
+    rulesSet: (rules) => `Group rules updated:\n\n${rules}`,
+    rulesCleared: () => 'Group rules cleared.',
+    adminsList: (list) => `🛡️ *Group Admins*\n\n${list}`,
+    adminsEmpty: 'Could not load the admin list.',
+    warningsReset: (user, count) => `Cleared ${count} warning(s) for @${user}.`,
+    unbannedAll: (count) => `Cleared ${count} banned user(s) from this group.`,
+    warnDecaySet: (days) => days > 0 ? `Warnings now expire after *${days} day(s)*.` : 'Warning expiry disabled (warnings never expire).',
+    warnDecayInvalid: 'Invalid value. Use: ?set-warndecay <days> (0 = never)',
+    settingsExtra: (decay, rules) => `*Warn decay:* ${decay}\n*Rules:* ${rules}`,
+    noMention: 'Please mention a user or reply to their message.',
     cantSelf: 'I cannot perform this action on myself.',
     cantOwner: 'Cannot perform this action on the group owner.',
     cantDm: (user) => `Could not DM @${user}. They may have DMs disabled.`,
@@ -49,7 +62,7 @@ const translations = {
       'The bot automatically deletes profanity in groups where it is admin.',
     helpAdmin:
       '🛡️ *Admin Commands*\n' +
-      '(requires bot to be admin)\n\n' +
+      '(requires the sender and the bot to be admin)\n\n' +
       '?warn @user [reason] - Warn a user via DM\n' +
       '?warnings @user - Show user warnings\n' +
       '?kick @user - Remove a user from the group\n' +
@@ -140,7 +153,20 @@ const translations = {
     langSet: (code, name) => `Jazyk nastaven na *${name}* (${code}) pro tuto skupinu.`,
     langUnknown: (code) => `Neznámý kód jazyka "${code}". Použijte: en, cs, es, de, fr, pt, ru, id.`,
     notAdmin: 'Tento příkaz mohou používat pouze administrátoři skupiny.',
-    noMention: 'Prosím označte alespoň jednoho uživatele.',
+    helpPublicExtra: '?rules - Zobrazit pravidla skupiny',
+    helpAdminExtra: '?set-warndecay <dny> - Automatická expirace varování (0 = nikdy)\n?set-rules <text> - Nastavit pravidla skupiny\n?rules - Zobrazit pravidla skupiny\n?admins - Seznam adminů skupiny\n?resetwarnings @user - Vymazat všechna varování uživatele\n?unban all - Vymazat seznam zabanovaných',
+    rulesTitle: (rules) => `📜 *Pravidla skupiny*\n\n${rules}`,
+    rulesEmpty: 'Pro tuto skupinu nejsou nastavena žádná pravidla.',
+    rulesSet: (rules) => `Pravidla skupiny byla aktualizována:\n\n${rules}`,
+    rulesCleared: () => 'Pravidla skupiny byla vymazána.',
+    adminsList: (list) => `🛡️ *Admini skupiny*\n\n${list}`,
+    adminsEmpty: 'Seznam adminů se nepodařilo načíst.',
+    warningsReset: (user, count) => `Vymazáno ${count} varování pro @${user}.`,
+    unbannedAll: (count) => `Ze skupiny bylo odebráno ${count} zabanovaných uživatelů.`,
+    warnDecaySet: (days) => days > 0 ? `Varování nyní vyprší po *${days} dnech*.` : 'Expirace varování vypnuta (varování nikdy nevyprší).',
+    warnDecayInvalid: 'Neplatná hodnota. Použijte: ?set-warndecay <dny> (0 = nikdy)',
+    settingsExtra: (decay, rules) => `*Expirace varování:* ${decay}\n*Pravidla:* ${rules}`,
+    noMention: 'Uveďte uživatele nebo odpovězte na jeho zprávu.',
     cantSelf: 'Tuto akci na sobě nemohu provést.',
     cantOwner: 'Tuto akci nelze provést na majiteli skupiny.',
     cantDm: (user) => `Nemohu poslat DM @${user}. Může mít vypnuté zprávy.`,
@@ -171,7 +197,7 @@ const translations = {
       'Bot automaticky maže vulgarity ve skupinách, kde je admin.',
     helpAdmin:
       '🛡️ *Admin Příkazy*\n' +
-      '(vyžaduje admin práva bota)\n\n' +
+      '(vyžaduje admin práva odesílatele i bota)\n\n' +
       '?warn @user [důvod] - Varovat uživatele přes DM\n' +
       '?warnings @user - Zobrazit varování uživatele\n' +
       '?kick @user - Odebrat uživatele ze skupiny\n' +
@@ -262,7 +288,20 @@ const translations = {
     langSet: (code, name) => `Idioma cambiado a *${name}* (${code}) para este grupo.`,
     langUnknown: (code) => `Código de idioma "${code}" desconocido. Usa: en, cs, es, de, fr, pt, ru, id.`,
     notAdmin: 'Solo los administradores del grupo pueden usar este comando.',
-    noMention: 'Por favor menciona al menos un usuario.',
+    helpPublicExtra: '?rules - Mostrar las reglas del grupo',
+    helpAdminExtra: '?set-warndecay <días> - Caducidad automática de advertencias (0 = nunca)\n?set-rules <texto> - Establecer las reglas del grupo\n?rules - Mostrar las reglas del grupo\n?admins - Listar los administradores del grupo\n?resetwarnings @usuario - Borrar todas las advertencias de un usuario\n?unban all - Borrar la lista de baneados',
+    rulesTitle: (rules) => `📜 *Reglas del grupo*\n\n${rules}`,
+    rulesEmpty: 'No se han establecido reglas para este grupo.',
+    rulesSet: (rules) => `Reglas del grupo actualizadas:\n\n${rules}`,
+    rulesCleared: () => 'Reglas del grupo borradas.',
+    adminsList: (list) => `🛡️ *Administradores del grupo*\n\n${list}`,
+    adminsEmpty: 'No se pudo cargar la lista de administradores.',
+    warningsReset: (user, count) => `Se borraron ${count} advertencia(s) de @${user}.`,
+    unbannedAll: (count) => `Se eliminaron ${count} usuario(s) baneado(s) de este grupo.`,
+    warnDecaySet: (days) => days > 0 ? `Las advertencias caducarán después de *${days} día(s)*.` : 'Caducidad de advertencias desactivada (nunca caducan).',
+    warnDecayInvalid: 'Valor no válido. Usa: ?set-warndecay <días> (0 = nunca)',
+    settingsExtra: (decay, rules) => `*Caducidad de advertencias:* ${decay}\n*Reglas:* ${rules}`,
+    noMention: 'Menciona a un usuario o responde a su mensaje.',
     cantSelf: 'No puedo hacer esto conmigo mismo.',
     cantOwner: 'No se puede hacer esto con el dueño del grupo.',
     cantDm: (user) => `No pude enviar MD a @${user}. Puede tener los MD desactivados.`,
@@ -293,7 +332,7 @@ const translations = {
       'El bot elimina automáticamente groserías en grupos donde es admin.',
     helpAdmin:
       '🛡️ *Comandos de Admin*\n' +
-      '(requiere que el bot sea admin)\n\n' +
+      '(requiere que el remitente y el bot sean admins)\n\n' +
       '?warn @user [razón] - Advertir a un usuario por DM\n' +
       '?warnings @user - Mostrar avisos del usuario\n' +
       '?kick @user - Expulsar a un usuario del grupo\n' +
@@ -384,7 +423,20 @@ const translations = {
     langSet: (code, name) => `Sprache auf *${name}* (${code}) für diese Gruppe gesetzt.`,
     langUnknown: (code) => `Unbekannter Sprachcode "${code}". Verwende: en, cs, es, de, fr, pt, ru, id.`,
     notAdmin: 'Nur Gruppenadministratoren können diesen Befehl verwenden.',
-    noMention: 'Bitte erwähne mindestens einen Benutzer.',
+    helpPublicExtra: '?rules - Gruppenregeln anzeigen',
+    helpAdminExtra: '?set-warndecay <Tage> - Verwarnungen automatisch verfallen lassen (0 = nie)\n?set-rules <Text> - Gruppenregeln festlegen\n?rules - Gruppenregeln anzeigen\n?admins - Gruppenadmins auflisten\n?resetwarnings @user - Alle Verwarnungen eines Benutzers löschen\n?unban all - Bannliste dieser Gruppe leeren',
+    rulesTitle: (rules) => `📜 *Gruppenregeln*\n\n${rules}`,
+    rulesEmpty: 'Für diese Gruppe wurden keine Regeln festgelegt.',
+    rulesSet: (rules) => `Gruppenregeln aktualisiert:\n\n${rules}`,
+    rulesCleared: () => 'Gruppenregeln gelöscht.',
+    adminsList: (list) => `🛡️ *Gruppenadmins*\n\n${list}`,
+    adminsEmpty: 'Die Adminliste konnte nicht geladen werden.',
+    warningsReset: (user, count) => `${count} Verwarnung(en) für @${user} gelöscht.`,
+    unbannedAll: (count) => `${count} gesperrte Benutzer aus dieser Gruppe entfernt.`,
+    warnDecaySet: (days) => days > 0 ? `Verwarnungen verfallen jetzt nach *${days} Tag(en)*.` : 'Verfall von Verwarnungen deaktiviert (sie verfallen nie).',
+    warnDecayInvalid: 'Ungültiger Wert. Verwende: ?set-warndecay <Tage> (0 = nie)',
+    settingsExtra: (decay, rules) => `*Verwarnungs-Verfall:* ${decay}\n*Regeln:* ${rules}`,
+    noMention: 'Erwähne einen Benutzer oder antworte auf seine Nachricht.',
     cantSelf: 'Ich kann diese Aktion nicht auf mich selbst anwenden.',
     cantOwner: 'Diese Aktion kann nicht auf den Gruppenbesitzer angewendet werden.',
     cantDm: (user) => `Konnte @${user} keine DM senden. Möglicherweise sind DMs deaktiviert.`,
@@ -415,7 +467,7 @@ const translations = {
       'Der Bot löscht automatisch Schimpfwörter in Gruppen, in denen er Admin ist.',
     helpAdmin:
       '🛡️ *Admin-Befehle*\n' +
-      '(erfordert Admin-Rechte des Bots)\n\n' +
+      '(erfordert Admin-Rechte des Absenders und des Bots)\n\n' +
       '?warn @user [Grund] - Benutzer per DM warnen\n' +
       '?warnings @user - Warnungen des Benutzers anzeigen\n' +
       '?kick @user - Benutzer aus Gruppe entfernen\n' +
@@ -506,7 +558,20 @@ const translations = {
     langSet: (code, name) => `Langue définie sur *${name}* (${code}) pour ce groupe.`,
     langUnknown: (code) => `Code de langue "${code}" inconnu. Utilisez : en, cs, es, de, fr, pt, ru, id.`,
     notAdmin: 'Seuls les administrateurs du groupe peuvent utiliser cette commande.',
-    noMention: 'Veuillez mentionner au moins un utilisateur.',
+    helpPublicExtra: '?rules - Afficher les règles du groupe',
+    helpAdminExtra: '?set-warndecay <jours> - Expiration automatique des avertissements (0 = jamais)\n?set-rules <texte> - Définir les règles du groupe\n?rules - Afficher les règles du groupe\n?admins - Lister les admins du groupe\n?resetwarnings @utilisateur - Effacer tous les avertissements d\'un utilisateur\n?unban all - Vider la liste des bannis',
+    rulesTitle: (rules) => `📜 *Règles du groupe*\n\n${rules}`,
+    rulesEmpty: "Aucune règle n'a été définie pour ce groupe.",
+    rulesSet: (rules) => `Règles du groupe mises à jour :\n\n${rules}`,
+    rulesCleared: () => 'Règles du groupe effacées.',
+    adminsList: (list) => `🛡️ *Admins du groupe*\n\n${list}`,
+    adminsEmpty: 'Impossible de charger la liste des admins.',
+    warningsReset: (user, count) => `${count} avertissement(s) effacé(s) pour @${user}.`,
+    unbannedAll: (count) => `${count} utilisateur(s) banni(s) retiré(s) de ce groupe.`,
+    warnDecaySet: (days) => days > 0 ? `Les avertissements expirent désormais après *${days} jour(s)*.` : "Expiration des avertissements désactivée (ils n'expirent jamais).",
+    warnDecayInvalid: 'Valeur invalide. Utilisez : ?set-warndecay <jours> (0 = jamais)',
+    settingsExtra: (decay, rules) => `*Expiration des avertissements :* ${decay}\n*Règles :* ${rules}`,
+    noMention: 'Mentionnez un utilisateur ou répondez à son message.',
     cantSelf: 'Je ne peux pas effectuer cette action sur moi-même.',
     cantOwner: 'Impossible d\'effectuer cette action sur le propriétaire du groupe.',
     cantDm: (user) => `Impossible d\'envoyer un MP à @${user}. Il a peut-être désactivé les MP.`,
@@ -537,7 +602,7 @@ const translations = {
       'Le bot supprime automatiquement les grossièretés dans les groupes où il est admin.',
     helpAdmin:
       '🛡️ *Commandes Admin*\n' +
-      '(nécessite que le bot soit admin)\n\n' +
+      '(nécessite que l\'expéditeur et le bot soient admins)\n\n' +
       '?warn @user [raison] - Avertir un utilisateur par MP\n' +
       '?warnings @user - Voir les avertissements\n' +
       '?kick @user - Expulser un utilisateur du groupe\n' +
@@ -628,7 +693,20 @@ const translations = {
     langSet: (code, name) => `Idioma definido como *${name}* (${code}) para este grupo.`,
     langUnknown: (code) => `Código de idioma "${code}" desconhecido. Use: en, cs, es, de, fr, pt, ru, id.`,
     notAdmin: 'Apenas administradores do grupo podem usar este comando.',
-    noMention: 'Por favor, mencione pelo menos um usuário.',
+    helpPublicExtra: '?rules - Mostrar as regras do grupo',
+    helpAdminExtra: '?set-warndecay <dias> - Expiração automática de avisos (0 = nunca)\n?set-rules <texto> - Definir as regras do grupo\n?rules - Mostrar as regras do grupo\n?admins - Listar os administradores do grupo\n?resetwarnings @usuário - Limpar todos os avisos de um usuário\n?unban all - Limpar a lista de banidos',
+    rulesTitle: (rules) => `📜 *Regras do grupo*\n\n${rules}`,
+    rulesEmpty: 'Nenhuma regra foi definida para este grupo.',
+    rulesSet: (rules) => `Regras do grupo atualizadas:\n\n${rules}`,
+    rulesCleared: () => 'Regras do grupo removidas.',
+    adminsList: (list) => `🛡️ *Administradores do grupo*\n\n${list}`,
+    adminsEmpty: 'Não foi possível carregar a lista de administradores.',
+    warningsReset: (user, count) => `${count} aviso(s) removido(s) de @${user}.`,
+    unbannedAll: (count) => `${count} usuário(s) banido(s) removido(s) deste grupo.`,
+    warnDecaySet: (days) => days > 0 ? `Os avisos agora expiram após *${days} dia(s)*.` : 'Expiração de avisos desativada (nunca expiram).',
+    warnDecayInvalid: 'Valor inválido. Use: ?set-warndecay <dias> (0 = nunca)',
+    settingsExtra: (decay, rules) => `*Expiração de avisos:* ${decay}\n*Regras:* ${rules}`,
+    noMention: 'Mencione um usuário ou responda à mensagem dele.',
     cantSelf: 'Não posso fazer isso comigo mesmo.',
     cantOwner: 'Não é possível fazer isso com o dono do grupo.',
     cantDm: (user) => `Não foi possível enviar DM para @${user}. Pode ter DMs desativadas.`,
@@ -659,7 +737,7 @@ const translations = {
       'O bot exclui automaticamente palavrões em grupos onde é admin.',
     helpAdmin:
       '🛡️ *Comandos de Admin*\n' +
-      '(requer que o bot seja admin)\n\n' +
+      '(requer que o remetente e o bot sejam admins)\n\n' +
       '?warn @user [motivo] - Avisar um usuário por DM\n' +
       '?warnings @user - Ver avisos do usuário\n' +
       '?kick @user - Remover um usuário do grupo\n' +
@@ -750,7 +828,20 @@ const translations = {
     langSet: (code, name) => `Язык изменён на *${name}* (${code}) для этой группы.`,
     langUnknown: (code) => `Неизвестный код языка "${code}". Используйте: en, cs, es, de, fr, pt, ru, id.`,
     notAdmin: 'Эту команду могут использовать только администраторы группы.',
-    noMention: 'Пожалуйста, упомяните хотя бы одного пользователя.',
+    helpPublicExtra: '?rules - Показать правила группы',
+    helpAdminExtra: '?set-warndecay <дни> - Автоматическое истечение предупреждений (0 = никогда)\n?set-rules <текст> - Задать правила группы\n?rules - Показать правила группы\n?admins - Список администраторов группы\n?resetwarnings @user - Сбросить все предупреждения пользователя\n?unban all - Очистить список забаненных',
+    rulesTitle: (rules) => `📜 *Правила группы*\n\n${rules}`,
+    rulesEmpty: 'Для этой группы правила не заданы.',
+    rulesSet: (rules) => `Правила группы обновлены:\n\n${rules}`,
+    rulesCleared: () => 'Правила группы удалены.',
+    adminsList: (list) => `🛡️ *Администраторы группы*\n\n${list}`,
+    adminsEmpty: 'Не удалось загрузить список администраторов.',
+    warningsReset: (user, count) => `Сброшено предупреждений: ${count} для @${user}.`,
+    unbannedAll: (count) => `Из группы удалено забаненных пользователей: ${count}.`,
+    warnDecaySet: (days) => days > 0 ? `Предупреждения теперь истекают через *${days} дн.*` : 'Истечение предупреждений отключено (никогда не истекают).',
+    warnDecayInvalid: 'Неверное значение. Используйте: ?set-warndecay <дни> (0 = никогда)',
+    settingsExtra: (decay, rules) => `*Истечение предупреждений:* ${decay}\n*Правила:* ${rules}`,
+    noMention: 'Упомяните пользователя или ответьте на его сообщение.',
     cantSelf: 'Я не могу выполнить это действие над собой.',
     cantOwner: 'Нельзя выполнить это действие над владельцем группы.',
     cantDm: (user) => `Не удалось отправить ЛС @${user}. Возможно, у него отключены личные сообщения.`,
@@ -781,7 +872,7 @@ const translations = {
       'Бот автоматически удаляет нецензурную лексику в группах, где он админ.',
     helpAdmin:
       '🛡️ *Команды Админа*\n' +
-      '(требуются права админа бота)\n\n' +
+      '(требуются права админа у отправителя и бота)\n\n' +
       '?warn @user [причина] - Предупредить пользователя в ЛС\n' +
       '?warnings @user - Показать предупреждения\n' +
       '?kick @user - Исключить пользователя из группы\n' +
@@ -872,7 +963,20 @@ const translations = {
     langSet: (code, name) => `Bahasa diatur ke *${name}* (${code}) untuk grup ini.`,
     langUnknown: (code) => `Kode bahasa "${code}" tidak dikenal. Gunakan: en, cs, es, de, fr, pt, ru, id.`,
     notAdmin: 'Hanya admin grup yang dapat menggunakan perintah ini.',
-    noMention: 'Harap sebutkan setidaknya satu pengguna.',
+    helpPublicExtra: '?rules - Tampilkan aturan grup',
+    helpAdminExtra: '?set-warndecay <hari> - Kedaluwarsa peringatan otomatis (0 = tidak pernah)\n?set-rules <teks> - Tetapkan aturan grup\n?rules - Tampilkan aturan grup\n?admins - Daftar admin grup\n?resetwarnings @pengguna - Hapus semua peringatan pengguna\n?unban all - Kosongkan daftar blokir',
+    rulesTitle: (rules) => `📜 *Aturan Grup*\n\n${rules}`,
+    rulesEmpty: 'Belum ada aturan yang ditetapkan untuk grup ini.',
+    rulesSet: (rules) => `Aturan grup diperbarui:\n\n${rules}`,
+    rulesCleared: () => 'Aturan grup dihapus.',
+    adminsList: (list) => `🛡️ *Admin Grup*\n\n${list}`,
+    adminsEmpty: 'Tidak dapat memuat daftar admin.',
+    warningsReset: (user, count) => `${count} peringatan dihapus untuk @${user}.`,
+    unbannedAll: (count) => `${count} pengguna diblokir dihapus dari grup ini.`,
+    warnDecaySet: (days) => days > 0 ? `Peringatan kini kedaluwarsa setelah *${days} hari*.` : 'Kedaluwarsa peringatan dinonaktifkan (tidak pernah kedaluwarsa).',
+    warnDecayInvalid: 'Nilai tidak valid. Gunakan: ?set-warndecay <hari> (0 = tidak pernah)',
+    settingsExtra: (decay, rules) => `*Kedaluwarsa peringatan:* ${decay}\n*Aturan:* ${rules}`,
+    noMention: 'Sebutkan pengguna atau balas pesannya.',
     cantSelf: 'Saya tidak bisa melakukan tindakan ini pada diri sendiri.',
     cantOwner: 'Tidak bisa melakukan tindakan ini pada pemilik grup.',
     cantDm: (user) => `Tidak dapat mengirim DM ke @${user}. Mungkin DM dinonaktifkan.`,
@@ -903,7 +1007,7 @@ const translations = {
       'Bot otomatis menghapus kata kasar di grup tempat bot menjadi admin.',
     helpAdmin:
       '🛡️ *Perintah Admin*\n' +
-      '(perlu bot menjadi admin)\n\n' +
+      '(perlu pengirim dan bot menjadi admin)\n\n' +
       '?warn @user [alasan] - Peringatkan pengguna via DM\n' +
       '?warnings @user - Lihat peringatan pengguna\n' +
       '?kick @user - Keluarkan pengguna dari grup\n' +

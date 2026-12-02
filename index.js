@@ -3,15 +3,31 @@ const {
   useMultiFileAuthState,
   DisconnectReason,
   Browsers,
-  jidNormalizedUser,
 } = require('@whiskeysockets/baileys');
 const { Boom } = require('@hapi/boom');
 const pino = require('pino');
 const qrcode = require('qrcode-terminal');
 const fs = require('fs');
 const path = require('path');
+const dns = require('dns').promises;
 const { checkText, stripDiacritics } = require('./badwords');
 const { t, DEFAULT_LANG, translations } = require('./lang');
+const {
+  extractText,
+  getTargetJids,
+  parseDuration,
+  formatDuration,
+  renderTemplate,
+  storeFetchResult,
+  bareJid,
+  stripDevice,
+  sameJid,
+  findCustomCommandFor,
+  isPrivateIp,
+  isBlockedHostname,
+  isParticipantMatch,
+  canonicalParticipantJid,
+} = require('./utils');
 
 const AUTH_DIR = './auth';
 const DATA_DIR = './data';
@@ -23,9 +39,17 @@ const CUSTOM_WORDS_FILE = path.join(DATA_DIR, 'custom_words.json');
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
 const IGNORED_FILE = path.join(DATA_DIR, 'ignored.json');
 const CUSTOM_COMMANDS_FILE = path.join(DATA_DIR, 'custom_commands.json');
-const LOG_LEVEL = 'info';
+const STATS_FILE = path.join(DATA_DIR, 'stats.json');
+const NON_ADMIN_FILE = path.join(DATA_DIR, 'nonadmin.json');
+const LOG_LEVEL = process.env.LOG_LEVEL || 'info';
 const ADMIN_CACHE_TTL = 60_000;
-const NON_ADMIN_INTERVAL = 60_000;
+const GROUP_META_TTL = 60_000;
+const MAINTENANCE_INTERVAL = 60_000;
+const ADMIN_REQUEST_INTERVAL = 86_400_000; // ask for admin at most once a day per group
+const SAVE_DEBOUNCE_MS = 250;
+const FETCH_TIMEOUT_MS = 10_000;
+const FETCH_MAX_REDIRECTS = 3;
+const FETCH_MAX_BYTES = 4_000;
 const SPAM_WINDOW = 5000;
 const SPAM_THRESHOLD = 5;
 const SPAM_MUTE_DURATION = 300_000;
@@ -59,6 +83,13 @@ const ignoredUsers = new Map();
 const groupStats = new Map();
 const customCommands = new Map();
 const senderAdminCache = new Map();
+const groupMetaCache = new Map();
+const pendingSaves = new Map();
+let saveTimer = null;
+let currentSock = null;
+let shuttingDown = false;
+let reconnectAttempt = 0;
+let reconnectTimer = null;
 
 const STATUS = {
   startTime: Date.now(),
@@ -74,6 +105,42 @@ function getBotId(sock) {
   return sock.user?.id;
 }
 
+async function getGroupMeta(sock, groupJid, { force = false } = {}) {
+  const cached = groupMetaCache.get(groupJid);
+  if (!force && cached && Date.now() - cached.time < GROUP_META_TTL) return cached.value;
+  const value = await sock.groupMetadata(groupJid);
+  groupMetaCache.set(groupJid, { time: Date.now(), value });
+  return value;
+}
+
+/** Resolve a raw sender JID to its canonical participant identity. */
+async function resolveSenderJid(sock, groupJid, jid) {
+  if (!isGroup(groupJid) || !jid) return jid;
+  try {
+    const meta = await getGroupMeta(sock, groupJid);
+    return canonicalParticipantJid(meta, jid);
+  } catch (_) {
+    return jid;
+  }
+}
+
+/** Resolve and de-duplicate command targets (mentions or reply author). */
+async function resolveTargetJids(sock, groupJid, jids) {
+  if (!jids.length) return [];
+  let meta;
+  try { meta = await getGroupMeta(sock, groupJid); } catch (_) { return jids; }
+  const seen = new Set();
+  const out = [];
+  for (const jid of jids) {
+    const canonical = canonicalParticipantJid(meta, jid) || jid;
+    const key = stripDevice(canonical);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(canonical);
+  }
+  return out;
+}
+
 async function isBotAdmin(sock, groupJid) {
   const botId = getBotId(sock);
   if (!botId) return null;
@@ -85,16 +152,10 @@ async function isBotAdmin(sock, groupJid) {
   }
 
   try {
-    const normalizedBotIds = new Set([
-      jidNormalizedUser(botId),
-      sock.user?.lid ? jidNormalizedUser(sock.user.lid) : null,
-      botId,
-      sock.user?.lid,
-    ].filter(Boolean));
-    const meta = await sock.groupMetadata(groupJid);
-    const me = meta.participants.find((p) => {
-      return normalizedBotIds.has(p.id) || normalizedBotIds.has(jidNormalizedUser(p.id));
-    });
+    const meta = await getGroupMeta(sock, groupJid);
+    const me = meta.participants.find((p) => (
+      isParticipantMatch(p, botId) || (sock.user?.lid && isParticipantMatch(p, sock.user.lid))
+    ));
     const result = !!(me?.admin === 'admin' || me?.admin === 'superadmin' || me?.isAdmin);
     adminCache.set(groupJid, { time: now, value: result });
     return result;
@@ -102,18 +163,6 @@ async function isBotAdmin(sock, groupJid) {
     logger.error({ err, groupJid }, 'Failed to fetch group metadata');
     return null;
   }
-}
-
-function extractText(msg) {
-  if (!msg.message) return null;
-  const m = msg.message;
-  if (m.conversation) return m.conversation;
-  if (m.extendedTextMessage?.text) return m.extendedTextMessage.text;
-  if (m.imageMessage?.caption) return m.imageMessage.caption;
-  if (m.videoMessage?.caption) return m.videoMessage.caption;
-  if (m.documentMessage?.caption) return m.documentMessage.caption;
-  if (m.audioMessage?.caption) return m.audioMessage.caption;
-  return null;
 }
 
 const loadJson = (file, label) => {
@@ -130,13 +179,39 @@ const loadJson = (file, label) => {
   return {};
 };
 
-const saveJson = (file, label, data) => {
-  try {
-    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(file, JSON.stringify(data, null, 2));
-  } catch (err) {
-    logger.error({ err }, `Failed to save ${label}`);
+/**
+ * Write `data` to `file` atomically (tmp file + rename) so a crash mid-write
+ * cannot leave a truncated JSON file behind.
+ */
+function writeJsonAtomic(file, data) {
+  if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+  fs.renameSync(tmp, file);
+}
+
+function flushSaves() {
+  if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+  for (const [file, entry] of pendingSaves) {
+    try {
+      writeJsonAtomic(file, entry.get());
+    } catch (err) {
+      logger.error({ err }, `Failed to save ${entry.label}`);
+    }
   }
+  pendingSaves.clear();
+}
+
+/**
+ * Queue a debounced save. `data` may be a value or a getter; a getter keeps
+ * the on-disk snapshot in sync with mutations made before the flush runs.
+ */
+const saveJson = (file, label, data) => {
+  const get = typeof data === 'function' ? data : () => data;
+  pendingSaves.set(file, { label, get });
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => { saveTimer = null; flushSaves(); }, SAVE_DEBOUNCE_MS);
+  if (typeof saveTimer.unref === 'function') saveTimer.unref();
 };
 
 function loadBannedUsers() {
@@ -146,9 +221,22 @@ function loadBannedUsers() {
   }
 }
 function saveBannedUsers() {
-  const data = {};
-  for (const [gJid, users] of bannedUsers) data[gJid] = [...users];
-  saveJson(BANNED_FILE, 'banned users', data);
+  saveJson(BANNED_FILE, 'banned users', () => {
+    const data = {};
+    for (const [gJid, users] of bannedUsers) data[gJid] = [...users];
+    return data;
+  });
+}
+
+/** Ban-list lookup tolerant of LID/phone and device-suffix differences. */
+function isBannedJid(groupJid, jid) {
+  const set = bannedUsers.get(groupJid);
+  if (!set || !jid) return false;
+  if (set.has(jid)) return true;
+  for (const banned of set) {
+    if (sameJid(banned, jid)) return true;
+  }
+  return false;
 }
 
 function loadGroupLangs() {
@@ -156,7 +244,7 @@ function loadGroupLangs() {
   for (const [gJid, lang] of Object.entries(data)) groupLangs.set(gJid, lang);
 }
 function saveGroupLangs() {
-  saveJson(LANGS_FILE, 'group languages', Object.fromEntries(groupLangs));
+  saveJson(LANGS_FILE, 'group languages', () => Object.fromEntries(groupLangs));
 }
 
 function getGroupLang(groupJid) {
@@ -173,27 +261,31 @@ function loadMutes() {
   cleanExpiredMutes();
 }
 function saveMutes() {
-  const data = {};
-  for (const [gJid, users] of mutedUsers) {
-    const obj = {};
-    for (const [u, e] of users) obj[u] = e;
-    if (Object.keys(obj).length) data[gJid] = obj;
-  }
-  saveJson(MUTES_FILE, 'muted users', data);
+  saveJson(MUTES_FILE, 'muted users', () => {
+    const data = {};
+    for (const [gJid, users] of mutedUsers) {
+      const obj = {};
+      for (const [u, e] of users) obj[u] = e;
+      if (Object.keys(obj).length) data[gJid] = obj;
+    }
+    return data;
+  });
 }
 
 function isMuted(groupJid, userJid) {
   const group = mutedUsers.get(groupJid);
   if (!group) return false;
-  const expires = group.get(userJid);
-  if (!expires) return false;
-  if (Date.now() > expires) {
-    group.delete(userJid);
-    if (group.size === 0) mutedUsers.delete(groupJid);
-    saveMutes();
-    return false;
+  for (const [key, expires] of group) {
+    if (key !== userJid && !sameJid(key, userJid)) continue;
+    if (Date.now() > expires) {
+      group.delete(key);
+      if (group.size === 0) mutedUsers.delete(groupJid);
+      saveMutes();
+      return false;
+    }
+    return true;
   }
-  return true;
+  return false;
 }
 
 async function checkExpiredMutes(sock) {
@@ -204,12 +296,12 @@ async function checkExpiredMutes(sock) {
         users.delete(user);
         const lang = getGroupLang(gJid);
         let groupName = gJid;
-        try { groupName = (await sock.groupMetadata(gJid)).subject || gJid; } catch (_) {}
+        try { groupName = (await getGroupMeta(sock, gJid)).subject || gJid; } catch (_) {}
         try {
           await sock.sendMessage(user, { text: t(lang, 'unmuteDm')(groupName) });
         } catch (_) {}
         try {
-          await sock.sendMessage(gJid, { text: t(lang, 'unmuteGc')(user.split('@')[0]), mentions: [user] });
+          await sock.sendMessage(gJid, { text: t(lang, 'unmuteGc')(bareJid(user)), mentions: [user] });
         } catch (_) {}
         saveMutes();
       }
@@ -227,29 +319,6 @@ function cleanExpiredMutes() {
   }
 }
 
-function parseDuration(text) {
-  const match = text.trim().match(/^(\d+)\s*(s|m|d)?$/i);
-  if (!match) return null;
-  const n = parseInt(match[1], 10);
-  return n * ({ s: 1000, m: 60_000, d: 86_400_000 })[(match[2] || 'm').toLowerCase()];
-}
-
-function formatDuration(ms) {
-  if (ms >= 86_400_000) return `${ms / 86_400_000}d`;
-  if (ms >= 60_000) return `${ms / 60_000}m`;
-  return `${ms / 1000}s`;
-}
-
-function getMentionedJids(msg) {
-  if (!msg.message) return [];
-  for (const key of Object.keys(msg.message)) {
-    if (msg.message[key]?.contextInfo?.mentionedJid?.length) {
-      return msg.message[key].contextInfo.mentionedJid;
-    }
-  }
-  return [];
-}
-
 function loadWarnings() {
   const data = loadJson(WARNINGS_FILE, 'warnings');
   for (const [gJid, users] of Object.entries(data)) {
@@ -259,14 +328,33 @@ function loadWarnings() {
   }
 }
 function saveWarnings() {
-  const data = {};
-  for (const [gJid, users] of warnings) {
-    data[gJid] = Object.fromEntries(users);
+  saveJson(WARNINGS_FILE, 'warnings', () => {
+    const data = {};
+    for (const [gJid, users] of warnings) data[gJid] = Object.fromEntries(users);
+    return data;
+  });
+}
+
+function loadStats() {
+  const data = loadJson(STATS_FILE, 'group stats');
+  for (const [gJid, stats] of Object.entries(data)) groupStats.set(gJid, stats);
+}
+function saveStats() {
+  saveJson(STATS_FILE, 'group stats', () => Object.fromEntries(groupStats));
+}
+
+function loadNonAdminNotified() {
+  const data = loadJson(NON_ADMIN_FILE, 'admin request timestamps');
+  for (const [gJid, ts] of Object.entries(data)) {
+    if (typeof ts === 'number') nonAdminNotified.set(gJid, ts);
   }
-  saveJson(WARNINGS_FILE, 'warnings', data);
+}
+function saveNonAdminNotified() {
+  saveJson(NON_ADMIN_FILE, 'admin request timestamps', () => Object.fromEntries(nonAdminNotified));
 }
 
 function addWarning(groupJid, userJid, reason, by) {
+  pruneWarnings(groupJid, userJid);
   if (!warnings.has(groupJid)) warnings.set(groupJid, new Map());
   const users = warnings.get(groupJid);
   if (!users.has(userJid)) users.set(userJid, []);
@@ -279,6 +367,30 @@ function getWarnLimit(groupJid) {
   return groupSettings.get(groupJid)?.warnLimit || DEFAULT_WARN_LIMIT;
 }
 
+/** Days after which warnings expire (0 = never). */
+function getWarnDecayDays(groupJid) {
+  const days = Number(groupSettings.get(groupJid)?.warnDecayDays);
+  return Number.isFinite(days) && days > 0 ? Math.floor(days) : 0;
+}
+
+/** Drop expired warnings for a user and return the remaining entries. */
+function pruneWarnings(groupJid, userJid) {
+  const users = warnings.get(groupJid);
+  const entries = users?.get(userJid);
+  if (!entries) return [];
+  const days = getWarnDecayDays(groupJid);
+  if (days <= 0) return entries;
+  const cutoff = Date.now() - days * 86_400_000;
+  const kept = entries.filter((entry) => !entry?.time || entry.time >= cutoff);
+  if (kept.length !== entries.length) {
+    if (kept.length) users.set(userJid, kept);
+    else users.delete(userJid);
+    if (users.size === 0) warnings.delete(groupJid);
+    saveWarnings();
+  }
+  return kept;
+}
+
 function loadCustomBadwords() {
   const data = loadJson(CUSTOM_WORDS_FILE, 'custom words');
   for (const [gJid, words] of Object.entries(data)) {
@@ -286,9 +398,11 @@ function loadCustomBadwords() {
   }
 }
 function saveCustomBadwords() {
-  const data = {};
-  for (const [gJid, words] of customBadwords) data[gJid] = [...words];
-  saveJson(CUSTOM_WORDS_FILE, 'custom words', data);
+  saveJson(CUSTOM_WORDS_FILE, 'custom words', () => {
+    const data = {};
+    for (const [gJid, words] of customBadwords) data[gJid] = [...words];
+    return data;
+  });
 }
 
 function loadSettings() {
@@ -298,8 +412,7 @@ function loadSettings() {
   }
 }
 function saveSettings() {
-  const data = Object.fromEntries(groupSettings);
-  saveJson(SETTINGS_FILE, 'group settings', data);
+  saveJson(SETTINGS_FILE, 'group settings', () => Object.fromEntries(groupSettings));
 }
 
 function getSetting(groupJid, key, def) {
@@ -326,13 +439,21 @@ function loadIgnored() {
   }
 }
 function saveIgnored() {
-  const data = {};
-  for (const [gJid, s] of ignoredUsers) data[gJid] = [...s];
-  saveJson(IGNORED_FILE, 'ignored users', data);
+  saveJson(IGNORED_FILE, 'ignored users', () => {
+    const data = {};
+    for (const [gJid, s] of ignoredUsers) data[gJid] = [...s];
+    return data;
+  });
 }
 
 function isIgnored(groupJid, userJid) {
-  return ignoredUsers.get(groupJid)?.has(userJid) || false;
+  const set = ignoredUsers.get(groupJid);
+  if (!set) return false;
+  if (set.has(userJid)) return true;
+  for (const ignored of set) {
+    if (sameJid(ignored, userJid)) return true;
+  }
+  return false;
 }
 
 function bumpStat(groupJid, key) {
@@ -341,6 +462,7 @@ function bumpStat(groupJid, key) {
   s[key] = (s[key] || 0) + 1;
   if (Date.now() - s.lastDay > 86400000) { s.lastDay = Date.now(); s.today = 0; }
   s.today = (s.today || 0) + 1;
+  saveStats();
 }
 
 function checkSpam(groupJid, userJid) {
@@ -374,7 +496,7 @@ function checkCustomWords(text, groupJid) {
 }
 
 async function autoPunish(sock, groupJid, userJid, groupName) {
-  const count = (warnings.get(groupJid)?.get(userJid) || []).length;
+  const count = pruneWarnings(groupJid, userJid).length;
   const limit = getWarnLimit(groupJid);
   if (count < limit) return false;
 
@@ -393,7 +515,7 @@ async function autoPunish(sock, groupJid, userJid, groupName) {
       try {
         await sock.sendMessage(userJid, { text: t(lang, 'autoMuteDm')(groupName, count, limit, durStr) });
       } catch (_) {}
-      await sock.sendMessage(groupJid, { text: t(lang, 'autoMuted')(userJid.split('@')[0], count, limit, durStr), mentions: [userJid] });
+      await sock.sendMessage(groupJid, { text: t(lang, 'autoMuted')(bareJid(userJid), count, limit, durStr), mentions: [userJid] });
       return true;
     }
 
@@ -410,12 +532,12 @@ async function autoPunish(sock, groupJid, userJid, groupName) {
         try {
           await sock.sendMessage(userJid, { text: t(lang, 'autoBanDm')(groupName, count, limit) });
         } catch (_) {}
-        await sock.sendMessage(groupJid, { text: t(lang, 'autoBanned')(userJid.split('@')[0], count, limit), mentions: [userJid] });
+        await sock.sendMessage(groupJid, { text: t(lang, 'autoBanned')(bareJid(userJid), count, limit), mentions: [userJid] });
       } else {
         try {
           await sock.sendMessage(userJid, { text: t(lang, 'autoKickDm')(groupName, count, limit) });
         } catch (_) {}
-        await sock.sendMessage(groupJid, { text: t(lang, 'autoKicked')(userJid.split('@')[0], count, limit), mentions: [userJid] });
+        await sock.sendMessage(groupJid, { text: t(lang, 'autoKicked')(bareJid(userJid), count, limit), mentions: [userJid] });
       }
       return true;
     }
@@ -434,8 +556,10 @@ async function notifyNonAdminGroups(sock) {
       const isAdmin = await isBotAdmin(sock, jid);
       if (isAdmin === null || isAdmin === true) continue;
       const now = Date.now();
-      if (now - (nonAdminNotified.get(jid) || 0) < NON_ADMIN_INTERVAL) continue;
+      // Persisted + daily: an un-admin'd group is asked at most once a day.
+      if (now - (nonAdminNotified.get(jid) || 0) < ADMIN_REQUEST_INTERVAL) continue;
       nonAdminNotified.set(jid, now);
+      saveNonAdminNotified();
       await sock.sendMessage(jid, { text: t(getGroupLang(jid), 'adminRequest') });
     }
   } catch (err) {
@@ -444,7 +568,13 @@ async function notifyNonAdminGroups(sock) {
 }
 
 async function connect() {
+  if (shuttingDown) return;
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+
+  if (currentSock) {
+    try { currentSock.end(undefined); } catch (_) {}
+    currentSock = null;
+  }
 
   const sock = makeWASocket({
     auth: state,
@@ -452,8 +582,9 @@ async function connect() {
     browser: Browsers.macOS('Chrome'),
     markOnlineOnConnect: true,
   });
+  currentSock = sock;
 
-  let nonAdminTimer = null;
+  let maintenanceTimer = null;
 
   sock.ev.on('creds.update', saveCreds);
 
@@ -461,18 +592,39 @@ async function connect() {
     if (qr) { qrcode.generate(qr, { small: true }); logger.info('Scan the QR code to pair'); }
     if (connection === 'open') {
       STATUS.connected = true;
+      reconnectAttempt = 0;
       logger.info('Bot started successfully');
       adminCache.clear();
-      nonAdminNotified.clear();
-      if (nonAdminTimer) clearInterval(nonAdminTimer);
-      nonAdminTimer = setInterval(() => { notifyNonAdminGroups(sock); checkExpiredMutes(sock); }, NON_ADMIN_INTERVAL);
+      senderAdminCache.clear();
+      groupMetaCache.clear();
+      if (maintenanceTimer) clearInterval(maintenanceTimer);
+      maintenanceTimer = setInterval(() => { notifyNonAdminGroups(sock); checkExpiredMutes(sock); }, MAINTENANCE_INTERVAL);
       notifyNonAdminGroups(sock);
     }
     if (connection === 'close') {
       STATUS.connected = false;
-      if (nonAdminTimer) { clearInterval(nonAdminTimer); nonAdminTimer = null; }
-      const sc = (lastDisconnect?.error instanceof Boom) ? lastDisconnect.error.output.statusCode : undefined;
-      if (sc !== DisconnectReason.loggedOut) setTimeout(() => connect(), 5000);
+      if (maintenanceTimer) { clearInterval(maintenanceTimer); maintenanceTimer = null; }
+      flushSaves();
+      if (shuttingDown) return;
+
+      const code = (lastDisconnect?.error instanceof Boom) ? lastDisconnect.error.output.statusCode : undefined;
+      if (code === DisconnectReason.loggedOut) {
+        logger.error('Session logged out. Delete ./auth and re-pair the device.');
+        process.exit(1);
+      }
+      if (code === DisconnectReason.connectionReplaced) {
+        logger.error('Connection replaced by another session. Refusing to reconnect to avoid a login fight.');
+        process.exit(1);
+      }
+
+      reconnectAttempt += 1;
+      const delay = Math.min(30_000, 1000 * 2 ** (reconnectAttempt - 1)) + Math.floor(Math.random() * 500);
+      logger.warn({ attempt: reconnectAttempt, delay, statusCode: code }, 'Connection closed; reconnecting');
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        connect().catch((err) => logger.error({ err }, 'Reconnect failed'));
+      }, delay);
     }
   });
 
@@ -486,28 +638,35 @@ async function connect() {
 
   sock.ev.on('group-participants.update', async ({ id, participants, action, author }) => {
     adminCache.delete(id);
-    nonAdminNotified.delete(id);
+    groupMetaCache.delete(id);
     // Promotion/demotion must take effect immediately, so drop cached roles.
     for (const key of senderAdminCache.keys()) {
       if (key.startsWith(`${id}:`)) senderAdminCache.delete(key);
     }
 
-    if (action === 'add') {
+    const now = Date.now();
+    if (nonAdminNotified.get(id) && now - nonAdminNotified.get(id) >= ADMIN_REQUEST_INTERVAL) {
+      nonAdminNotified.delete(id);
+      saveNonAdminNotified();
+    }
+
+    let meta = null;
+    try { meta = await getGroupMeta(sock, id, { force: true }); } catch (_) {}
+
+    if (action === 'add' || action === 'request_join') {
       for (const p of participants) {
-        if (bannedUsers.get(id)?.has(p)) {
+        const canonical = meta ? canonicalParticipantJid(meta, p) : p;
+        if (isBannedJid(id, p) || isBannedJid(id, canonical)) {
           try {
             await sock.groupParticipantsUpdate(id, [p], 'remove');
             logger.info({ group: id, participant: p }, 'Kicked banned user who was re-added');
           } catch (_) {}
+          continue;
         }
-      }
-
-      const welcome = getSetting(id, 'welcome', '');
-      if (welcome) {
-        for (const p of participants) {
-          if (bannedUsers.get(id)?.has(p)) continue;
+        const welcome = getSetting(id, 'welcome', '');
+        if (action === 'add' && welcome) {
           try {
-            await sock.sendMessage(id, { text: welcome.replace('{user}', `@${p.split('@')[0]}`), mentions: [p] });
+            await sock.sendMessage(id, { text: welcome.replace('{user}', `@${bareJid(canonical) || bareJid(p)}`), mentions: [p] });
           } catch (_) {}
         }
       }
@@ -517,9 +676,10 @@ async function connect() {
       const goodbye = getSetting(id, 'goodbye', '');
       if (goodbye) {
         for (const p of participants) {
-          if (author && author === p) continue;
+          if (author && sameJid(author, p)) continue;
+          const canonical = meta ? canonicalParticipantJid(meta, p) : p;
           try {
-            await sock.sendMessage(id, { text: goodbye.replace('{user}', `@${p.split('@')[0]}`), mentions: [p] });
+            await sock.sendMessage(id, { text: goodbye.replace('{user}', `@${bareJid(canonical) || bareJid(p)}`), mentions: [p] });
           } catch (_) {}
         }
       }
@@ -527,7 +687,9 @@ async function connect() {
   });
 
   sock.ev.on('group.join-request', async ({ id, participant }) => {
-    if (bannedUsers.get(id)?.has(participant)) {
+    let canonical = participant;
+    try { canonical = canonicalParticipantJid(await getGroupMeta(sock, id, { force: true }), participant); } catch (_) {}
+    if (isBannedJid(id, participant) || isBannedJid(id, canonical)) {
       try { await sock.groupRequestParticipantsUpdate(id, [participant], 'reject'); }
       catch (err) { logger.error({ err }, 'Failed to reject join request'); }
     }
@@ -535,6 +697,17 @@ async function connect() {
 
   return sock;
 }
+
+function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  logger.info({ signal }, 'Shutting down');
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+  flushSaves();
+  try { currentSock?.end?.(undefined); } catch (_) {}
+  setTimeout(() => process.exit(0), 500).unref?.();
+}
+
 
 function formatUptime(ms) {
   const s = Math.floor(ms / 1000);
@@ -551,7 +724,10 @@ async function runPublicCommand(sock, cmd, replyJid, remoteJid) {
   const lang = getGroupLang(remoteJid);
   if (cmd === '!ping') { await sock.sendMessage(replyJid, { text: t(lang, 'pong') }); return true; }
   if (cmd === '!credits') { await sock.sendMessage(replyJid, { text: t(lang, 'credits') }); return true; }
-  if (cmd === '!help') { await sock.sendMessage(replyJid, { text: t(lang, 'helpPublic') }); return true; }
+  if (cmd === '!help') {
+    await sock.sendMessage(replyJid, { text: t(lang, 'helpPublic') + '\n' + t(lang, 'helpPublicExtra') });
+    return true;
+  }
   if (cmd === '!coinflip') {
     const result = Math.random() < 0.5 ? 'heads' : 'tails';
     await sock.sendMessage(replyJid, { text: t(lang, 'coinflip')(t(lang, result)) });
@@ -559,6 +735,15 @@ async function runPublicCommand(sock, cmd, replyJid, remoteJid) {
   }
   if (cmd === '!status') {
     await sock.sendMessage(replyJid, { text: t(lang, 'status')(STATUS.connected, formatUptime(Date.now() - STATUS.startTime)) });
+    return true;
+  }
+  // Public because reading the rules helps every member; setting them is admin-only.
+  if (cmd === '?rules') {
+    if (!isGroup(remoteJid)) return false;
+    const rules = (getSetting(remoteJid, 'rules', '') || '').trim();
+    await sock.sendMessage(replyJid, {
+      text: rules ? t(lang, 'rulesTitle')(rules) : t(lang, 'rulesEmpty'),
+    });
     return true;
   }
   return false;
@@ -570,20 +755,25 @@ async function runAdminCommand(sock, cmd, msg, remoteJid, sender) {
     '?help': () => {
       const lang = getGroupLang(remoteJid);
       const codes = Object.keys(translations).map(c => c === lang ? `*${c}*` : c).join(', ');
-      sock.sendMessage(remoteJid, { text: t(lang, 'helpAdmin') + '\n\n*Available languages:* ' + codes });
+      sock.sendMessage(remoteJid, { text: t(lang, 'helpAdmin') + '\n' + t(lang, 'helpAdminExtra') + '\n\n*Available languages:* ' + codes });
     },
     '?warnings': () => handleWarnings(sock, msg, cmd, remoteJid),
     '?warn': () => handleAdminCommand(sock, msg, cmd, remoteJid, sender),
     '?kick': () => handleAdminCommand(sock, msg, cmd, remoteJid, sender),
     '?ban': () => handleAdminCommand(sock, msg, cmd, remoteJid, sender),
     '?unban': () => handleUnban(sock, msg, cmd, remoteJid),
+    '?admins': () => handleAdmins(sock, remoteJid),
+    '?resetwarnings': () => handleResetWarnings(sock, msg, cmd, remoteJid),
+    '?clearwarnings': () => handleResetWarnings(sock, msg, cmd, remoteJid),
     '?unmute': () => handleMuteCommand(sock, msg, cmd, remoteJid, sender),
     '?mute': () => handleMuteCommand(sock, msg, cmd, remoteJid, sender),
     '?addword': () => handleAddWord(sock, cmd, remoteJid),
     '?removeword': () => handleRemoveWord(sock, cmd, remoteJid),
     '?settings': () => handleSettings(sock, remoteJid),
     '?set-warnlimit': () => handleSetWarnLimit(sock, cmd, remoteJid),
+    '?set-warndecay': () => handleSetWarnDecay(sock, cmd, remoteJid),
     '?set-warnpunish': () => handleSetWarnPunish(sock, cmd, remoteJid),
+    '?set-rules': () => handleSetRules(sock, cmd, remoteJid),
     '?set-antispam': () => handleSetAntiSpam(sock, cmd, remoteJid),
     '?set-welcome': () => handleSetWelcome(sock, cmd, remoteJid),
     '?set-goodbye': () => handleSetGoodbye(sock, cmd, remoteJid),
@@ -613,9 +803,12 @@ async function runAdminCommand(sock, cmd, msg, remoteJid, sender) {
 async function handleMessage(sock, msg) {
   if (!msg.key || msg.key.fromMe) return;
   const remoteJid = msg.key.remoteJid;
-  const sender = msg.key.participant || remoteJid;
-  const text = extractText(msg);
+  if (!remoteJid) return;
+
+  let sender = msg.key.participant || remoteJid;
+  const text = extractText(msg.message);
   if (!text) return;
+  if (isGroup(remoteJid)) sender = await resolveSenderJid(sock, remoteJid, sender);
 
   if (isGroup(remoteJid)) trackMsgKey(remoteJid, msg.key);
 
@@ -623,7 +816,7 @@ async function handleMessage(sock, msg) {
     await sock.sendMessage(remoteJid, { delete: msg.key });
     addWarning(remoteJid, sender, 'muted', 'bot');
     let groupName = 'Unknown Group';
-    try { groupName = (await sock.groupMetadata(remoteJid)).subject || groupName; } catch (_) {}
+    try { groupName = (await getGroupMeta(sock, remoteJid)).subject || groupName; } catch (_) {}
     await autoPunish(sock, remoteJid, sender, groupName);
     return;
   }
@@ -643,10 +836,10 @@ async function handleMessage(sock, msg) {
       const lang = getGroupLang(remoteJid);
       try {
         let gname = 'Unknown Group';
-        try { gname = (await sock.groupMetadata(remoteJid)).subject || gname; } catch (_) {}
+        try { gname = (await getGroupMeta(sock, remoteJid)).subject || gname; } catch (_) {}
         await sock.sendMessage(sender, { text: t(lang, 'spamMuteDm')(gname, formatDuration(SPAM_MUTE_DURATION)) });
       } catch (_) {}
-      await sock.sendMessage(remoteJid, { text: t(lang, 'spamMuted')(sender.split('@')[0]), mentions: [sender] });
+      await sock.sendMessage(remoteJid, { text: t(lang, 'spamMuted')(bareJid(sender)), mentions: [sender] });
     }
     await sock.sendMessage(remoteJid, { delete: msg.key });
     return;
@@ -662,12 +855,11 @@ async function handleMessage(sock, msg) {
   if (isIgnored(remoteJid, sender)) return;
 
   let badResult = checkCustomWords(text, remoteJid);
-  const isCustom = badResult.found;
   if (!badResult.found) badResult = checkText(text);
   if (!badResult.found) return;
 
   let groupName = 'Unknown Group';
-  try { groupName = (await sock.groupMetadata(remoteJid)).subject || groupName; } catch (_) {}
+  try { groupName = (await getGroupMeta(sock, remoteJid)).subject || groupName; } catch (_) {}
 
   await sock.sendMessage(remoteJid, { delete: msg.key });
   bumpStat(remoteJid, 'deleted');
@@ -681,28 +873,35 @@ async function handleMessage(sock, msg) {
 }
 
 async function handleAdminCommand(sock, msg, cmd, groupJid, sender) {
-  const mentions = getMentionedJids(msg);
+  const targets = await resolveTargetJids(sock, groupJid, getTargetJids(msg.message));
   const lang = getGroupLang(groupJid);
-  if (mentions.length === 0) { await sock.sendMessage(groupJid, { text: t(lang, 'noMention') }); return; }
+  if (targets.length === 0) { await sock.sendMessage(groupJid, { text: t(lang, 'noMention') }); return; }
 
   const botId = getBotId(sock);
   let meta;
-  try { meta = await sock.groupMetadata(groupJid); } catch (_) {}
+  try { meta = await getGroupMeta(sock, groupJid); } catch (_) {}
   const ownerJid = meta?.owner;
   const groupName = meta?.subject || 'Unknown Group';
 
-  for (const target of mentions) {
-    if (target === botId || target === sock.user?.lid) { await sock.sendMessage(groupJid, { text: t(lang, 'cantSelf') }); continue; }
-    if (target === ownerJid) { await sock.sendMessage(groupJid, { text: t(lang, 'cantOwner') }); continue; }
+  for (const target of targets) {
+    const name = bareJid(target);
+    if (sameJid(target, botId) || (sock.user?.lid && sameJid(target, sock.user.lid))) {
+      await sock.sendMessage(groupJid, { text: t(lang, 'cantSelf') });
+      continue;
+    }
+    if (sameJid(target, ownerJid)) {
+      await sock.sendMessage(groupJid, { text: t(lang, 'cantOwner') });
+      continue;
+    }
 
     if (cmd.startsWith('?warn')) {
       bumpStat(groupJid, 'warns');
       const reason = cmd.replace(/^\?warn\s*/, '').trim() || 'No reason provided';
       try { await sock.sendMessage(target, { text: t(lang, 'adminWarn')(groupName, reason) }); } catch (_) {}
-      const count = addWarning(groupJid, target, reason, sender.split('@')[0]);
+      const count = addWarning(groupJid, target, reason, bareJid(sender));
       const limit = getWarnLimit(groupJid);
-      await sock.sendMessage(groupJid, { text: t(lang, 'warnCount')(target.split('@')[0], count, limit), mentions: [target] });
-      await autoBanIfNeeded(sock, groupJid, target, groupName);
+      await sock.sendMessage(groupJid, { text: t(lang, 'warnCount')(name, count, limit), mentions: [target] });
+      await autoPunish(sock, groupJid, target, groupName);
     }
 
     if (cmd.startsWith('?kick')) {
@@ -712,8 +911,8 @@ async function handleAdminCommand(sock, msg, cmd, groupJid, sender) {
         if (r.status === '200') {
           warnings.get(groupJid)?.delete(target);
           saveWarnings();
-        } else { await sock.sendMessage(groupJid, { text: t(lang, 'kickFail')(target.split('@')[0], r.status), mentions: [target] }); }
-      } catch (_) { await sock.sendMessage(groupJid, { text: t(lang, 'kickFailSimple')(target.split('@')[0]), mentions: [target] }); }
+        } else { await sock.sendMessage(groupJid, { text: t(lang, 'kickFail')(name, r.status), mentions: [target] }); }
+      } catch (_) { await sock.sendMessage(groupJid, { text: t(lang, 'kickFailSimple')(name), mentions: [target] }); }
     }
 
     if (cmd.startsWith('?ban')) {
@@ -727,25 +926,31 @@ async function handleAdminCommand(sock, msg, cmd, groupJid, sender) {
           try { await sock.groupJoinApprovalMode(groupJid, 'on'); } catch (_) {}
           warnings.get(groupJid)?.delete(target);
           saveWarnings();
-          await sock.sendMessage(groupJid, { text: t(lang, 'banned')(target.split('@')[0]), mentions: [target] });
-        } else { await sock.sendMessage(groupJid, { text: t(lang, 'banFail')(target.split('@')[0], r.status), mentions: [target] }); }
-      } catch (_) { await sock.sendMessage(groupJid, { text: t(lang, 'banFailSimple')(target.split('@')[0]), mentions: [target] }); }
+          await sock.sendMessage(groupJid, { text: t(lang, 'banned')(name), mentions: [target] });
+        } else { await sock.sendMessage(groupJid, { text: t(lang, 'banFail')(name, r.status), mentions: [target] }); }
+      } catch (_) { await sock.sendMessage(groupJid, { text: t(lang, 'banFailSimple')(name), mentions: [target] }); }
     }
   }
 }
 
 async function handleMuteCommand(sock, msg, cmd, groupJid, sender) {
-  const mentions = getMentionedJids(msg);
+  const targets = await resolveTargetJids(sock, groupJid, getTargetJids(msg.message));
   const lang = getGroupLang(groupJid);
-  if (mentions.length === 0) { await sock.sendMessage(groupJid, { text: t(lang, 'noMention') }); return; }
+  if (targets.length === 0) { await sock.sendMessage(groupJid, { text: t(lang, 'noMention') }); return; }
+
+  const names = targets.map((j) => `@${bareJid(j)}`).join(', ');
 
   if (cmd.startsWith('?unmute')) {
     const group = mutedUsers.get(groupJid);
-    for (const target of mentions) {
-      if (group?.has(target)) { group.delete(target); if (group.size === 0) mutedUsers.delete(groupJid); }
+    for (const target of targets) {
+      if (!group) break;
+      for (const key of [...group.keys()]) {
+        if (sameJid(key, target)) group.delete(key);
+      }
     }
+    if (group && group.size === 0) mutedUsers.delete(groupJid);
     saveMutes();
-    await sock.sendMessage(groupJid, { text: t(lang, 'unmuted')(mentions.map(j => `@${j.split('@')[0]}`).join(', ')), mentions });
+    await sock.sendMessage(groupJid, { text: t(lang, 'unmuted')(names), mentions: targets });
     return;
   }
 
@@ -755,48 +960,106 @@ async function handleMuteCommand(sock, msg, cmd, groupJid, sender) {
 
   const botId = getBotId(sock);
   let meta;
-  try { meta = await sock.groupMetadata(groupJid); } catch (_) {}
+  try { meta = await getGroupMeta(sock, groupJid); } catch (_) {}
   const ownerJid = meta?.owner;
   const duration = formatDuration(ms);
   const groupName = meta?.subject || 'Unknown Group';
 
-  for (const target of mentions) {
-    if (target === botId || target === sock.user?.lid) { await sock.sendMessage(groupJid, { text: t(lang, 'cantSelf') }); continue; }
-    if (target === ownerJid) { await sock.sendMessage(groupJid, { text: t(lang, 'cantOwner') }); continue; }
+  for (const target of targets) {
+    if (sameJid(target, botId) || (sock.user?.lid && sameJid(target, sock.user.lid))) {
+      await sock.sendMessage(groupJid, { text: t(lang, 'cantSelf') });
+      continue;
+    }
+    if (sameJid(target, ownerJid)) {
+      await sock.sendMessage(groupJid, { text: t(lang, 'cantOwner') });
+      continue;
+    }
     if (!mutedUsers.has(groupJid)) mutedUsers.set(groupJid, new Map());
     mutedUsers.get(groupJid).set(target, Date.now() + ms);
     bumpStat(groupJid, 'mutes');
     try { await sock.sendMessage(target, { text: t(lang, 'muteDm')(groupName, duration) }); } catch (_) {}
   }
   saveMutes();
-  await sock.sendMessage(groupJid, { text: t(lang, 'muted')(mentions.map(j => `@${j.split('@')[0]}`).join(', '), duration), mentions });
+  await sock.sendMessage(groupJid, { text: t(lang, 'muted')(names, duration), mentions: targets });
 }
 
 async function handleUnban(sock, msg, cmd, groupJid) {
-  const mentions = getMentionedJids(msg);
   const lang = getGroupLang(groupJid);
-  if (mentions.length === 0) { await sock.sendMessage(groupJid, { text: t(lang, 'noMention') }); return; }
+
+  if (/^\?unban\s+all$/i.test(cmd.trim())) {
+    const count = bannedUsers.get(groupJid)?.size || 0;
+    bannedUsers.delete(groupJid);
+    saveBannedUsers();
+    await sock.sendMessage(groupJid, { text: t(lang, 'unbannedAll')(count) });
+    return;
+  }
+
+  const targets = await resolveTargetJids(sock, groupJid, getTargetJids(msg.message));
+  if (targets.length === 0) { await sock.sendMessage(groupJid, { text: t(lang, 'noMention') }); return; }
   const group = bannedUsers.get(groupJid);
   if (!group) return;
-  for (const target of mentions) group.delete(target);
+  for (const target of targets) {
+    for (const key of [...group]) {
+      if (sameJid(key, target)) group.delete(key);
+    }
+  }
   if (group.size === 0) bannedUsers.delete(groupJid);
   saveBannedUsers();
-  await sock.sendMessage(groupJid, { text: t(lang, 'unbanned')(mentions.map(j => `@${j.split('@')[0]}`).join(', ')), mentions });
+  const names = targets.map((j) => `@${bareJid(j)}`).join(', ');
+  await sock.sendMessage(groupJid, { text: t(lang, 'unbanned')(names), mentions: targets });
 }
 
 async function handleWarnings(sock, msg, cmd, groupJid) {
-  const mentions = getMentionedJids(msg);
+  const targets = await resolveTargetJids(sock, groupJid, getTargetJids(msg.message));
   const lang = getGroupLang(groupJid);
-  if (mentions.length === 0) { await sock.sendMessage(groupJid, { text: t(lang, 'noMention') }); return; }
-  for (const target of mentions) {
-    const w = warnings.get(groupJid)?.get(target) || [];
+  if (targets.length === 0) { await sock.sendMessage(groupJid, { text: t(lang, 'noMention') }); return; }
+  for (const target of targets) {
+    const w = pruneWarnings(groupJid, target);
     if (w.length === 0) {
-      await sock.sendMessage(groupJid, { text: t(lang, 'warningsNone')(target.split('@')[0]), mentions: [target] });
+      await sock.sendMessage(groupJid, { text: t(lang, 'warningsNone')(bareJid(target)), mentions: [target] });
     } else {
       const entries = w.map((e, i) => `${i + 1}. ${e.reason} (${e.by})`).join('\n');
-      await sock.sendMessage(groupJid, { text: t(lang, 'warningsList')(target.split('@')[0], w.length, getWarnLimit(groupJid), entries), mentions: [target] });
+      await sock.sendMessage(groupJid, { text: t(lang, 'warningsList')(bareJid(target), w.length, getWarnLimit(groupJid), entries), mentions: [target] });
     }
   }
+}
+
+async function handleResetWarnings(sock, msg, cmd, groupJid) {
+  const targets = await resolveTargetJids(sock, groupJid, getTargetJids(msg.message));
+  const lang = getGroupLang(groupJid);
+  if (targets.length === 0) { await sock.sendMessage(groupJid, { text: t(lang, 'noMention') }); return; }
+  const users = warnings.get(groupJid);
+  for (const target of targets) {
+    let cleared = 0;
+    if (users) {
+      for (const key of [...users.keys()]) {
+        if (sameJid(key, target)) cleared += (users.get(key) || []).length;
+      }
+    }
+    if (!cleared) { await sock.sendMessage(groupJid, { text: t(lang, 'warningsNone')(bareJid(target)), mentions: [target] }); continue; }
+    for (const key of [...users.keys()]) {
+      if (sameJid(key, target)) users.delete(key);
+    }
+    if (users.size === 0) warnings.delete(groupJid);
+    saveWarnings();
+    await sock.sendMessage(groupJid, { text: t(lang, 'warningsReset')(bareJid(target), cleared), mentions: [target] });
+  }
+}
+
+async function handleAdmins(sock, groupJid) {
+  const lang = getGroupLang(groupJid);
+  let meta;
+  try { meta = await getGroupMeta(sock, groupJid, { force: true }); } catch (_) {}
+  const admins = (meta?.participants || [])
+    .filter((p) => p.admin === 'admin' || p.admin === 'superadmin' || p.isAdmin)
+    .map((p) => p.phoneNumber || p.id || p.lid)
+    .filter(Boolean);
+  if (admins.length === 0) {
+    await sock.sendMessage(groupJid, { text: t(lang, 'adminsEmpty') });
+    return;
+  }
+  const list = admins.map((jid) => `• @${bareJid(jid)}`).join('\n');
+  await sock.sendMessage(groupJid, { text: t(lang, 'adminsList')(list), mentions: admins });
 }
 
 async function handleAddWord(sock, cmd, groupJid) {
@@ -830,8 +1093,33 @@ async function handleSettings(sock, groupJid) {
   const punishDur = s.warnPunishDuration ? formatDuration(s.warnPunishDuration) : '';
   const langName = translations[lang]?.name || lang;
   const ignoredCount = ignoredUsers.get(groupJid)?.size || 0;
-  const msg = t(lang, 'settingsDisplay')(langName, lang, warnLimit, punish, punishDur, antiSpam ? 'ON' : 'OFF', banCount, muteCount, customCount, ignoredCount, welcome, s.goodbye || '-');
+  const decayDays = getWarnDecayDays(groupJid);
+  const decay = decayDays > 0 ? `${decayDays}d` : '-';
+  const rules = (s.rules || '').trim() || '-';
+  const msg = t(lang, 'settingsDisplay')(langName, lang, warnLimit, punish, punishDur, antiSpam ? 'ON' : 'OFF', banCount, muteCount, customCount, ignoredCount, welcome, s.goodbye || '-')
+    + '\n' + t(lang, 'settingsExtra')(decay, rules);
   await sock.sendMessage(groupJid, { text: msg });
+}
+
+async function handleSetWarnDecay(sock, cmd, groupJid) {
+  const lang = getGroupLang(groupJid);
+  const raw = cmd.replace(/^\?set-warndecay\s*/, '').trim();
+  const days = parseInt(raw, 10);
+  if (!Number.isFinite(days) || days < 0) {
+    await sock.sendMessage(groupJid, { text: t(lang, 'warnDecayInvalid') });
+    return;
+  }
+  if (days === 0) delete groupSettings.get(groupJid)?.warnDecayDays;
+  else setSetting(groupJid, 'warnDecayDays', days);
+  saveSettings();
+  await sock.sendMessage(groupJid, { text: t(lang, 'warnDecaySet')(days) });
+}
+
+async function handleSetRules(sock, cmd, groupJid) {
+  const lang = getGroupLang(groupJid);
+  const rules = cmd.replace(/^\?set-rules\s*/, '').trim();
+  setSetting(groupJid, 'rules', rules);
+  await sock.sendMessage(groupJid, { text: t(lang, rules ? 'rulesSet' : 'rulesCleared')(rules) });
 }
 
 async function handleSetWarnLimit(sock, cmd, groupJid) {
@@ -893,28 +1181,32 @@ async function handlePurge(sock, cmd, groupJid) {
 }
 
 async function handleIgnore(sock, msg, groupJid) {
-  const mentions = getMentionedJids(msg);
+  const targets = await resolveTargetJids(sock, groupJid, getTargetJids(msg.message));
   const lang = getGroupLang(groupJid);
-  if (mentions.length === 0) { await sock.sendMessage(groupJid, { text: t(lang, 'noMention') }); return; }
-  for (const target of mentions) {
+  if (targets.length === 0) { await sock.sendMessage(groupJid, { text: t(lang, 'noMention') }); return; }
+  for (const target of targets) {
     if (!ignoredUsers.has(groupJid)) ignoredUsers.set(groupJid, new Set());
     ignoredUsers.get(groupJid).add(target);
   }
   saveIgnored();
-  const nameList = mentions.map(j => `@${j.split('@')[0]}`).join(', ');
-  await sock.sendMessage(groupJid, { text: t(lang, 'ignored')(nameList), mentions });
+  const nameList = targets.map((j) => `@${bareJid(j)}`).join(', ');
+  await sock.sendMessage(groupJid, { text: t(lang, 'ignored')(nameList), mentions: targets });
 }
 
 async function handleUnignore(sock, msg, groupJid) {
-  const mentions = getMentionedJids(msg);
+  const targets = await resolveTargetJids(sock, groupJid, getTargetJids(msg.message));
   const lang = getGroupLang(groupJid);
-  if (mentions.length === 0) { await sock.sendMessage(groupJid, { text: t(lang, 'noMention') }); return; }
-  for (const target of mentions) {
-    ignoredUsers.get(groupJid)?.delete(target);
+  if (targets.length === 0) { await sock.sendMessage(groupJid, { text: t(lang, 'noMention') }); return; }
+  const set = ignoredUsers.get(groupJid);
+  for (const target of targets) {
+    for (const key of [...(set || [])]) {
+      if (sameJid(key, target)) set.delete(key);
+    }
   }
+  if (set && set.size === 0) ignoredUsers.delete(groupJid);
   saveIgnored();
-  const nameList = mentions.map(j => `@${j.split('@')[0]}`).join(', ');
-  await sock.sendMessage(groupJid, { text: t(lang, 'unignored')(nameList), mentions });
+  const nameList = targets.map((j) => `@${bareJid(j)}`).join(', ');
+  await sock.sendMessage(groupJid, { text: t(lang, 'unignored')(nameList), mentions: targets });
 }
 
 async function handleStats(sock, groupJid) {
@@ -941,12 +1233,23 @@ async function handleImport(sock, cmd, groupJid) {
   const code = cmd.replace(/^\?import\s*/, '').trim();
   try {
     const data = JSON.parse(Buffer.from(code, 'base64').toString('utf8'));
-    if (data.settings) groupSettings.set(groupJid, data.settings);
-    if (data.lang) { groupLangs.set(groupJid, data.lang); saveGroupLangs(); }
-    if (data.banned) { bannedUsers.set(groupJid, new Set(data.banned)); saveBannedUsers(); }
-    if (data.ignored) { ignoredUsers.set(groupJid, new Set(data.ignored)); saveIgnored(); }
-    if (data.customWords) { customBadwords.set(groupJid, new Set(data.customWords)); saveCustomBadwords(); }
-    if (data.customCommands) { customCommands.set(groupJid, data.customCommands); saveCustomCommands(); }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('bad payload');
+
+    if (data.settings && typeof data.settings === 'object' && !Array.isArray(data.settings)) {
+      const settings = { ...data.settings };
+      if (settings.warnDecayDays !== undefined) {
+        const days = parseInt(settings.warnDecayDays, 10);
+        if (Number.isFinite(days) && days > 0) settings.warnDecayDays = days;
+        else delete settings.warnDecayDays;
+      }
+      if (settings.rules !== undefined) settings.rules = String(settings.rules).slice(0, 4000);
+      groupSettings.set(groupJid, settings);
+    }
+    if (data.lang && translations[data.lang]) { groupLangs.set(groupJid, data.lang); saveGroupLangs(); }
+    if (Array.isArray(data.banned)) { bannedUsers.set(groupJid, new Set(data.banned)); saveBannedUsers(); }
+    if (Array.isArray(data.ignored)) { ignoredUsers.set(groupJid, new Set(data.ignored)); saveIgnored(); }
+    if (Array.isArray(data.customWords)) { customBadwords.set(groupJid, new Set(data.customWords)); saveCustomBadwords(); }
+    if (Array.isArray(data.customCommands)) { customCommands.set(groupJid, data.customCommands); saveCustomCommands(); }
     saveSettings();
     await sock.sendMessage(groupJid, { text: t(getGroupLang(groupJid), 'imported') });
   } catch (_) {
@@ -962,20 +1265,34 @@ async function handleSetLang(sock, cmd, groupJid) {
   await sock.sendMessage(groupJid, { text: t(code, 'langSet')(code, translations[code].name) });
 }
 
-function renderTemplate(str, ctx) {
-  return String(str).replace(/\{(\w+)\}/g, (m, key) => (
-    Object.prototype.hasOwnProperty.call(ctx, key) ? String(ctx[key]) : m
-  ));
-}
-
 async function fetchText(url) {
+  const safeUrl = await validateFetchUrl(url);
+  if (!safeUrl) return 'Error: URL not allowed';
+
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 10000);
+  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
   try {
-    const res = await fetch(url, { signal: controller.signal, headers: { 'User-Agent': 'wa-mod-bot' } });
+    let current = safeUrl;
+    let res;
+    for (let redirects = 0; redirects <= FETCH_MAX_REDIRECTS; redirects++) {
+      res = await fetch(current, {
+        signal: controller.signal,
+        redirect: 'manual',
+        headers: { 'User-Agent': 'wa-mod-bot' },
+      });
+      if (res.status < 300 || res.status >= 400) break;
+      const location = res.headers.get('location');
+      if (!location) break;
+      const next = await validateFetchUrl(new URL(location, current).toString());
+      if (!next) return 'Error: redirect not allowed';
+      current = next;
+    }
     if (!res.ok) return `HTTP ${res.status}`;
-    const text = await res.text();
-    return text.length > 4000 ? text.slice(0, 4000) + '…' : text;
+    const type = (res.headers.get('content-type') || '').toLowerCase();
+    if (type && !/^(text\/|application\/(json|xml|x-www-form-urlencoded)|[^;]*\+(json|xml))/.test(type)) {
+      return `Error: unsupported content type (${type.split(';')[0]})`;
+    }
+    return await readBodyLimited(res, FETCH_MAX_BYTES);
   } catch (err) {
     return `Error: ${err.message}`;
   } finally {
@@ -983,17 +1300,38 @@ async function fetchText(url) {
   }
 }
 
-function storeFetchResult(ctx, raw, varName) {
-  ctx.result = raw;
-  if (varName) ctx[varName] = raw;
+/** Reject non-http(s), local hostnames and hosts resolving to private IPs. */
+async function validateFetchUrl(raw) {
+  let parsed;
+  try { parsed = new URL(raw); } catch (_) { return null; }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  if (parsed.username || parsed.password) return null;
+  if (isBlockedHostname(parsed.hostname)) return null;
+
+  const literal = parsed.hostname.replace(/^\[|\]$/g, '');
+  if (/^[\d.:]+$/.test(literal) && isPrivateIp(literal)) return null;
+
+  let addresses;
   try {
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      for (const [k, v] of Object.entries(parsed)) {
-        ctx[k] = typeof v === 'string' ? v : (v == null ? '' : (typeof v === 'object' ? JSON.stringify(v) : String(v)));
-      }
-    }
-  } catch (_) {}
+    addresses = await dns.lookup(parsed.hostname, { all: true });
+  } catch (_) {
+    return null;
+  }
+  if (!addresses.length) return null;
+  if (addresses.some((entry) => isPrivateIp(entry.address))) return null;
+  return parsed.toString();
+}
+
+async function readBodyLimited(res, limit) {
+  if (!res.body) return '';
+  const decoder = new TextDecoder();
+  let text = '';
+  for await (const chunk of res.body) {
+    text += decoder.decode(chunk, { stream: true });
+    if (text.length > limit) break;
+  }
+  text += decoder.decode();
+  return text.length > limit ? text.slice(0, limit) + '…' : text;
 }
 
 async function isSenderAdmin(sock, groupJid, senderJid) {
@@ -1003,14 +1341,8 @@ async function isSenderAdmin(sock, groupJid, senderJid) {
   const cached = senderAdminCache.get(cacheKey);
   if (cached && (now - cached.time) < ADMIN_CACHE_TTL) return cached.value;
   try {
-    const meta = await sock.groupMetadata(groupJid);
-    const senderIds = new Set([senderJid, jidNormalizedUser(senderJid)].filter(Boolean));
-    const p = meta.participants.find((x) => {
-      const ids = [x.id, x.lid, x.phoneNumber]
-        .filter(Boolean)
-        .flatMap((id) => [id, jidNormalizedUser(id)]);
-      return ids.some((id) => senderIds.has(id));
-    });
+    const meta = await getGroupMeta(sock, groupJid);
+    const p = meta.participants.find((x) => isParticipantMatch(x, senderJid));
     const result = !!(p?.admin === 'admin' || p?.admin === 'superadmin' || p?.isAdmin);
     senderAdminCache.set(cacheKey, { time: now, value: result });
     return result;
@@ -1027,17 +1359,11 @@ function loadCustomCommands() {
   }
 }
 function saveCustomCommands() {
-  saveJson(CUSTOM_COMMANDS_FILE, 'custom commands', Object.fromEntries(customCommands));
+  saveJson(CUSTOM_COMMANDS_FILE, 'custom commands', () => Object.fromEntries(customCommands));
 }
 
 function findCustomCommand(groupJid, cmd) {
-  const arr = customCommands.get(groupJid);
-  if (!arr || arr.length === 0) return null;
-  const trigger = cmd.split(/\s+/)[0].toLowerCase();
-  for (const c of arr) {
-    if (String(c.prefix + c.name).toLowerCase() === trigger) return c;
-  }
-  return null;
+  return findCustomCommandFor(customCommands.get(groupJid), cmd);
 }
 
 async function runCustomCommand(sock, cmd, msg, remoteJid, sender) {
@@ -1049,7 +1375,7 @@ async function runCustomCommand(sock, cmd, msg, remoteJid, sender) {
   const replyJid = isGroup(remoteJid) ? remoteJid : sender;
   const args = cmd.replace(/^\S+\s*/, '').trim();
   const ctx = {
-    user: sender.split('@')[0],
+    user: bareJid(sender),
     mention: sender,
     args,
     result: '',
@@ -1065,7 +1391,7 @@ async function runCustomCommand(sock, cmd, msg, remoteJid, sender) {
         storeFetchResult(ctx, body, (step.var || '').trim());
       } else if (step.type === 'command') {
         const cmdStr = renderTemplate(step.command || '', ctx).trim();
-        if (cmdStr.startsWith('!')) {
+        if (cmdStr.startsWith('!') || cmdStr === '?rules') {
           await runPublicCommand(sock, cmdStr, replyJid, remoteJid);
         } else if (cmdStr.startsWith('?') && await isBotAdmin(sock, remoteJid)) {
           await runAdminCommand(sock, cmdStr, msg, remoteJid, sender);
@@ -1086,4 +1412,11 @@ loadWarnings();
 loadCustomBadwords();
 loadSettings();
 loadCustomCommands();
+loadStats();
+loadNonAdminNotified();
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('unhandledRejection', (err) => { logger.error({ err }, 'Unhandled rejection'); });
+
 connect().catch((err) => { logger.error(err, 'Fatal startup error'); process.exit(1); });
