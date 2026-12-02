@@ -487,6 +487,10 @@ async function connect() {
   sock.ev.on('group-participants.update', async ({ id, participants, action, author }) => {
     adminCache.delete(id);
     nonAdminNotified.delete(id);
+    // Promotion/demotion must take effect immediately, so drop cached roles.
+    for (const key of senderAdminCache.keys()) {
+      if (key.startsWith(`${id}:`)) senderAdminCache.delete(key);
+    }
 
     if (action === 'add') {
       for (const p of participants) {
@@ -593,6 +597,15 @@ async function runAdminCommand(sock, cmd, msg, remoteJid, sender) {
 
   const prefix = Object.keys(commandMap).find(k => cmd.startsWith(k));
   if (!prefix) return false;
+
+  // Admin commands must be issued by a group admin, not just run through a
+  // group where the bot itself happens to be admin.
+  if (!(await isSenderAdmin(sock, remoteJid, sender))) {
+    const lang = getGroupLang(remoteJid);
+    try { await sock.sendMessage(remoteJid, { text: t(lang, 'notAdmin') }); } catch (_) {}
+    return true;
+  }
+
   await commandMap[prefix]();
   return true;
 }
@@ -984,18 +997,25 @@ function storeFetchResult(ctx, raw, varName) {
 }
 
 async function isSenderAdmin(sock, groupJid, senderJid) {
-  if (!isGroup(groupJid)) return false;
+  if (!isGroup(groupJid) || !senderJid) return false;
   const cacheKey = `${groupJid}:${senderJid}`;
   const now = Date.now();
   const cached = senderAdminCache.get(cacheKey);
   if (cached && (now - cached.time) < ADMIN_CACHE_TTL) return cached.value;
   try {
     const meta = await sock.groupMetadata(groupJid);
-    const p = meta.participants.find((x) => x.id === senderJid || jidNormalizedUser(x.id) === jidNormalizedUser(senderJid));
+    const senderIds = new Set([senderJid, jidNormalizedUser(senderJid)].filter(Boolean));
+    const p = meta.participants.find((x) => {
+      const ids = [x.id, x.lid, x.phoneNumber]
+        .filter(Boolean)
+        .flatMap((id) => [id, jidNormalizedUser(id)]);
+      return ids.some((id) => senderIds.has(id));
+    });
     const result = !!(p?.admin === 'admin' || p?.admin === 'superadmin' || p?.isAdmin);
     senderAdminCache.set(cacheKey, { time: now, value: result });
     return result;
-  } catch (_) {
+  } catch (err) {
+    logger.error({ err, groupJid, senderJid }, 'Failed to check sender admin status');
     return false;
   }
 }
