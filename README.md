@@ -153,9 +153,37 @@ Endpoints (relative to the API base path):
 | `POST` | `/groups/:jid/approve` | Approve/activate a group |
 | `POST` | `/groups/:jid/reject` | Block a group and make the bot leave |
 | `POST` | `/groups/:jid/unblock` | Remove a group from the blocked list |
+| `POST` | `/groups/:jid/leave` | Leave a group (clears its approval state) |
+| `GET` | `/groups/:jid/members` | Group subject and participant list |
+| `POST` | `/send` | Send a text message to a JID or phone number |
+| `POST` | `/send/:to` | Same as `/send` with the target in the path |
+| `POST` | `/messages/send` | Alias for `/send` |
 | `GET` | `/health` | Alias for `/status` |
 
 `:jid` must be URL-encoded (e.g. `12345%40g.us`).
+
+### Sending messages
+
+`POST /send` accepts:
+
+```json
+{
+  "to": "+1 (555) 123-4567",
+  "text": "Hello from the API",
+  "mentions": ["1234567890@s.whatsapp.net"]
+}
+```
+
+`to` can be a full JID (`123@s.whatsapp.net`, `123@lid`, `123@g.us`) or a phone
+number (separators and a leading `+` are allowed). `mentions` is optional. The
+response includes the normalized target JID and the sent message id.
+
+```bash
+curl -X POST http://127.0.0.1:3211/api/send \
+  -H "X-API-Key: <apiApiKey>" \
+  -H "Content-Type: application/json" \
+  -d '{"to":"+15551234567","text":"Hello from the API"}'
+```
 
 ## Development
 

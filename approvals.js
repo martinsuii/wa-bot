@@ -114,6 +114,13 @@ function unblock(jid) {
   return true;
 }
 
+/** Remove all approval state for a group (e.g. after the bot leaves it). */
+function forget(jid) {
+  const changed = state.approved.delete(jid) | state.blocked.delete(jid) | state.pending.delete(jid);
+  if (changed) save();
+  return !!changed;
+}
+
 function approveAllPending() {
   let count = 0;
   for (const jid of [...state.pending.keys()]) {
@@ -152,6 +159,7 @@ module.exports = {
   approve,
   reject,
   unblock,
+  forget,
   approveAllPending,
   getState,
 };

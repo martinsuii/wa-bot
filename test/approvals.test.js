@@ -42,4 +42,7 @@ test('approval lifecycle: initialize, pending, approve, reject, unblock', () => 
   assert.equal(approvals.isApproved('a@g.us'), true);
   assert.equal(approvals.isApproved('b@g.us'), true);
   assert.equal(approvals.getState().pending.length, 0);
+
+  approvals.forget('a@g.us');
+  assert.equal(approvals.isApproved('a@g.us'), false);
 });

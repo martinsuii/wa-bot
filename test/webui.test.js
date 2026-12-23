@@ -55,10 +55,15 @@ test('web UI and API authenticate, serve page, and manage groups', async (t) => 
 
   const webui = require('../webui');
   const left = [];
+  const sent = [];
   webui.start({
     getStatus: () => ({ connected: true, uptimeMs: 5000, groupsCount: 1 }),
     listGroups: async () => [{ jid: '123@g.us', subject: 'Test Group', status: 'pending', present: true }],
     leaveGroup: async (jid) => { left.push(jid); return true; },
+    sendMessage: async (to, text, mentions) => { sent.push({ to, text, mentions }); return { id: 'MSG1' }; },
+    getGroupInfo: async (jid) => ({
+      jid, subject: 'Test Group', size: 1, participants: [{ id: '111@s.whatsapp.net', admin: 'admin' }],
+    }),
     onConfigChanged: () => {},
   });
   t.after(() => webui.stop());
@@ -96,4 +101,40 @@ test('web UI and API authenticate, serve page, and manage groups', async (t) => 
   assert.equal(rejectJson.left, true);
   assert.deepEqual(left, ['456@g.us']);
   assert.equal(approvals.isBlocked('456@g.us'), true);
+
+  const send = await fetch(`${base}/api/send`, {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ to: '+1 (555) 123-4567', text: 'hello from api', mentions: ['999@s.whatsapp.net'] }),
+  });
+  assert.equal(send.status, 200);
+  const sendJson = await send.json();
+  assert.equal(sendJson.to, '15551234567@s.whatsapp.net');
+  assert.equal(sendJson.id, 'MSG1');
+  assert.deepEqual(sent, [{ to: '15551234567@s.whatsapp.net', text: 'hello from api', mentions: ['999@s.whatsapp.net'] }]);
+
+  const sendBad = await fetch(`${base}/api/send`, {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ to: 'not-a-number', text: 'hi' }),
+  });
+  assert.equal(sendBad.status, 400);
+
+  const sendPath = await fetch(`${base}/api/send/${encodeURIComponent('1234567890@s.whatsapp.net')}`, {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: 'path target' }),
+  });
+  assert.equal(sendPath.status, 200);
+  const sendPathJson = await sendPath.json();
+  assert.equal(sendPathJson.to, '1234567890@s.whatsapp.net');
+
+  const members = await fetch(`${base}/api/groups/${encodeURIComponent('123@g.us')}/members`, { headers });
+  assert.equal(members.status, 200);
+  const membersJson = await members.json();
+  assert.equal(membersJson.participants[0].id, '111@s.whatsapp.net');
+
+  const leave = await fetch(`${base}/api/groups/${encodeURIComponent('789@g.us')}/leave`, { method: 'POST', headers });
+  assert.equal(leave.status, 200);
+  assert.equal(approvals.isApproved('789@g.us'), false);
 });

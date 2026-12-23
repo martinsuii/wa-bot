@@ -138,6 +138,35 @@ function jidServer(jid) {
   return at === -1 ? null : str.slice(at + 1);
 }
 
+/** Normalize a user-supplied target (JID or phone number) into a WhatsApp JID. */
+function normalizeTargetJid(input) {
+  if (typeof input === 'number' && Number.isFinite(input)) input = String(input);
+  if (typeof input !== 'string') return null;
+  const raw = input.trim();
+  if (!raw) return null;
+
+  if (raw.includes('@')) {
+    const at = raw.lastIndexOf('@');
+    const userPart = raw.slice(0, at);
+    let server = raw.slice(at + 1).toLowerCase();
+    if (server === 'c.us') server = 's.whatsapp.net';
+    if (!['s.whatsapp.net', 'g.us', 'lid'].includes(server)) return null;
+    if (server === 'g.us') {
+      if (!/^[0-9-]+$/.test(userPart)) return null;
+      return `${userPart}@g.us`;
+    }
+    const baseUser = userPart.split(':')[0];
+    if (!/^\d+$/.test(baseUser)) return null;
+    return `${baseUser}@${server}`;
+  }
+
+  const compact = raw.replace(/[\s\-().]/g, '');
+  if (!/^\+?\d+$/.test(compact)) return null;
+  const digits = compact.replace(/^\+/, '');
+  if (digits.length < 5 || digits.length > 15) return null;
+  return `${digits}@s.whatsapp.net`;
+}
+
 /** Remove the `:device` part while keeping the server. */
 function stripDevice(jid) {
   return String(jid).replace(/:\d+@/, '@');
@@ -430,6 +459,7 @@ module.exports = {
   jidServer,
   stripDevice,
   sameJid,
+  normalizeTargetJid,
   commandToken,
   findCustomCommandFor,
   isPrivateIp,

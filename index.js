@@ -1300,6 +1300,39 @@ webui.start({
   }),
   listGroups: listGroupsForUi,
   leaveGroup: (jid) => leaveGroup(currentSock, jid),
+  sendMessage: async (to, text, mentions) => {
+    const sock = currentSock;
+    if (!sock || !STATUS.connected) {
+      const err = new Error('Bot is not connected');
+      err.statusCode = 503;
+      throw err;
+    }
+    const payload = { text };
+    if (mentions && mentions.length) payload.mentions = mentions;
+    const sent = await sock.sendMessage(to, payload);
+    return { id: sent?.key?.id || null, to };
+  },
+  getGroupInfo: async (jid) => {
+    const sock = currentSock;
+    if (!sock || !STATUS.connected) {
+      const err = new Error('Bot is not connected');
+      err.statusCode = 503;
+      throw err;
+    }
+    const meta = await getGroupMeta(sock, jid, { force: true });
+    const participants = (meta.participants || []).map((p) => ({
+      id: p.id || null,
+      phoneNumber: p.phoneNumber || null,
+      lid: p.lid || null,
+      admin: p.admin || null,
+    }));
+    return {
+      jid,
+      subject: meta.subject || jid,
+      size: participants.length,
+      participants,
+    };
+  },
   onConfigChanged: () => {
     if (currentSock) {
       syncGroupApprovals(currentSock).catch((err) => logger.error({ err }, 'Approval sync failed'));

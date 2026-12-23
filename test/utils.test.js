@@ -19,6 +19,7 @@ const {
   sameJid,
   findCustomCommandFor,
   commandToken,
+  normalizeTargetJid,
   isPrivateIp,
   isBlockedHostname,
   isParticipantMatch,
@@ -283,4 +284,18 @@ test('commandToken extracts the exact command name without prefix matching', () 
   assert.equal(commandToken('  ?rules  '), '?rules');
   assert.equal(commandToken('?warnfoo @user'), '?warnfoo');
   assert.equal(commandToken(''), '');
+});
+
+test('normalizeTargetJid accepts JIDs, groups and phone numbers', () => {
+  assert.equal(normalizeTargetJid('1234567890@s.whatsapp.net'), '1234567890@s.whatsapp.net');
+  assert.equal(normalizeTargetJid('123:4@s.whatsapp.net'), '123@s.whatsapp.net');
+  assert.equal(normalizeTargetJid('123@c.us'), '123@s.whatsapp.net');
+  assert.equal(normalizeTargetJid('123@lid'), '123@lid');
+  assert.equal(normalizeTargetJid('120363012345678901@g.us'), '120363012345678901@g.us');
+  assert.equal(normalizeTargetJid('+1 (555) 123-4567'), '15551234567@s.whatsapp.net');
+  assert.equal(normalizeTargetJid('491234567890'), '491234567890@s.whatsapp.net');
+  assert.equal(normalizeTargetJid(491234567890), '491234567890@s.whatsapp.net');
+  for (const bad of ['', 'abc', '123', '1234567890123456', '123@example.com', '12345a6']) {
+    assert.equal(normalizeTargetJid(bad), null, `${bad} should be rejected`);
+  }
 });

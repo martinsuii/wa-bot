@@ -15,6 +15,7 @@ const http = require('http');
 const crypto = require('crypto');
 const configModule = require('./config');
 const approvals = require('./approvals');
+const { normalizeTargetJid } = require('./utils');
 const { logger } = require('./logger');
 
 let servers = [];
@@ -138,6 +139,64 @@ async function handleApi(endpoint, req, res, url) {
     return;
   }
 
+  const sendMatch = endpoint.match(/^\/send(?:\/(.+))?$/);
+  if (method === 'POST' && (sendMatch || endpoint === '/messages/send' || endpoint === '/message')) {
+    if (req.headers['content-type'] && !/^application\/json\b/i.test(String(req.headers['content-type']))) {
+      sendJson(res, 415, { error: 'content-type must be application/json' });
+      return;
+    }
+    let body;
+    try { body = await readJson(req); } catch (err) { sendJson(res, 400, { error: err.message }); return; }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      sendJson(res, 400, { error: 'invalid payload' });
+      return;
+    }
+    let rawTo = sendMatch?.[1] ? sendMatch[1] : (body.to ?? body.jid ?? body.phone);
+    if (sendMatch?.[1]) {
+      try { rawTo = decodeURIComponent(rawTo); } catch (_) { sendJson(res, 400, { error: 'invalid target' }); return; }
+    }
+    const to = normalizeTargetJid(rawTo);
+    if (!to) {
+      sendJson(res, 400, { error: 'invalid target: provide a JID or phone number' });
+      return;
+    }
+    const text = typeof body.text === 'string' ? body.text : body.message;
+    if (typeof text !== 'string' || !text.trim()) {
+      sendJson(res, 400, { error: 'text is required' });
+      return;
+    }
+    if (text.length > 10000) {
+      sendJson(res, 400, { error: 'text too long (max 10000 characters)' });
+      return;
+    }
+    let mentions = [];
+    if (body.mentions !== undefined) {
+      if (!Array.isArray(body.mentions)) {
+        sendJson(res, 400, { error: 'mentions must be an array' });
+        return;
+      }
+      if (body.mentions.length > 100) {
+        sendJson(res, 400, { error: 'too many mentions (max 100)' });
+        return;
+      }
+      for (const entry of body.mentions) {
+        const jid = normalizeTargetJid(entry);
+        if (!jid || jid.endsWith('@g.us')) {
+          sendJson(res, 400, { error: 'invalid mention target' });
+          return;
+        }
+        mentions.push(jid);
+      }
+    }
+    try {
+      const result = await callbacks.sendMessage?.(to, text, mentions);
+      sendJson(res, 200, { ok: true, to, id: result?.id ?? null });
+    } catch (err) {
+      sendJson(res, err.statusCode || 502, { error: err.message || 'send failed' });
+    }
+    return;
+  }
+
   if (method === 'GET' && endpoint === '/groups') {
     let groups = [];
     try { groups = await callbacks.listGroups?.() || []; } catch (err) {
@@ -158,7 +217,32 @@ async function handleApi(endpoint, req, res, url) {
     return;
   }
 
-  let match = endpoint.match(/^\/groups\/([^/]+)\/approve$/);
+  let match = endpoint.match(/^\/groups\/([^/]+)\/members$/);
+  if (method === 'GET' && match) {
+    let jid;
+    try { jid = decodeURIComponent(match[1]); } catch (_) { sendJson(res, 400, { error: 'invalid group id' }); return; }
+    try {
+      const info = await callbacks.getGroupInfo?.(jid);
+      if (!info) { sendJson(res, 503, { error: 'bot is not connected' }); return; }
+      sendJson(res, 200, { ok: true, ...info });
+    } catch (err) {
+      sendJson(res, err.statusCode || 502, { error: err.message || 'failed to get group info' });
+    }
+    return;
+  }
+
+  match = endpoint.match(/^\/groups\/([^/]+)\/leave$/);
+  if (method === 'POST' && match) {
+    let jid;
+    try { jid = decodeURIComponent(match[1]); } catch (_) { sendJson(res, 400, { error: 'invalid group id' }); return; }
+    approvals.forget(jid);
+    let left = false;
+    try { left = await callbacks.leaveGroup?.(jid); } catch (err) { logger.error({ err, group: jid }, 'Leave group failed'); }
+    sendJson(res, 200, { ok: true, group: jid, left });
+    return;
+  }
+
+  match = endpoint.match(/^\/groups\/([^/]+)\/approve$/);
   if (method === 'POST' && match) {
     let jid;
     try { jid = decodeURIComponent(match[1]); } catch (_) { sendJson(res, 400, { error: 'invalid group id' }); return; }
