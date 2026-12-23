@@ -21,6 +21,7 @@ const {
   mutedUsers,
   warnings,
   customBadwords,
+  allowedWords,
   groupSettings,
   ignoredUsers,
   groupStats,
@@ -47,6 +48,8 @@ const {
   pruneWarnings,
   loadCustomBadwords,
   saveCustomBadwords,
+  loadAllowedWords,
+  saveAllowedWords,
   loadSettings,
   saveSettings,
   getSetting,
@@ -88,6 +91,8 @@ const SPAM_MUTE_DURATION = 300_000;
 const PURGE_BUFFER = 100;
 
 const adminCache = new Map();
+const processedMsgIds = new Set();
+const PROCESSED_MSG_LIMIT = 2000;
 const spamTimestamps = new Map();
 const msgKeyBuffer = new Map();
 const senderAdminCache = new Map();
@@ -105,6 +110,19 @@ const STATUS = {
 
 function isGroup(jid) {
   return jid?.endsWith('@g.us');
+}
+
+function isDuplicateMessage(msg) {
+  const id = msg?.key?.id;
+  if (!id) return false;
+  const key = `${msg.key.remoteJid || ''}:${id}`;
+  if (processedMsgIds.has(key)) return true;
+  processedMsgIds.add(key);
+  if (processedMsgIds.size > PROCESSED_MSG_LIMIT) {
+    const oldest = processedMsgIds.values().next().value;
+    if (oldest !== undefined) processedMsgIds.delete(oldest);
+  }
+  return false;
 }
 
 function getBotId(sock) {
@@ -352,20 +370,32 @@ function pruneCaches() {
   }
 }
 
-function checkCustomWords(text, groupJid) {
+function checkCustomWords(text, groupJid, allowed = null) {
   if (!text) return { found: false };
   const words = customBadwords.get(groupJid);
   if (!words || words.size === 0) return { found: false };
+  const allowedSet = new Set([...(allowed || [])].map(w => stripDiacritics(String(w).toLowerCase())));
   const folded = new Set([...words].map(w => stripDiacritics(w.toLowerCase())));
   const tokens = stripDiacritics(text.toLowerCase()).split(/[\s\-_.,!?;:'"()\[\]{}<>\/\\|@#$%^&*+=~`]+/).filter(Boolean);
   for (const token of tokens) {
+    if (allowedSet.has(token)) continue;
     if (folded.has(token)) return { found: true, word: token };
   }
   const compact = stripDiacritics(text.toLowerCase()).replace(/[^a-z0-9]/g, '');
   for (const w of folded) {
+    if (allowedSet.has(w)) continue;
     if (w.length >= 3 && compact.includes(w)) return { found: true, word: w };
   }
   return { found: false };
+}
+
+function detectLinkViolation(text, groupJid) {
+  const antiInvite = getSetting(groupJid, 'antiInvite', false);
+  const antiLink = getSetting(groupJid, 'antiLink', false);
+  if (!antiInvite && !antiLink) return null;
+  if (antiInvite && /(?:chat\.whatsapp\.com|whatsapp\.com\/channel)\/\S+/i.test(text)) return 'invite';
+  if (antiLink && (/(?:https?:\/\/|www\.)\S+/i.test(text) || /(?:wa\.me|t\.me|chat\.whatsapp\.com)\/\S+/i.test(text))) return 'link';
+  return null;
 }
 
 async function autoPunish(sock, groupJid, userJid, groupName) {
@@ -507,6 +537,7 @@ async function connect() {
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     if (type !== 'notify') return;
     for (const msg of messages) {
+      if (isDuplicateMessage(msg)) continue;
       try { await handleMessage(sock, msg); }
       catch (err) { logger.error({ err, msgKey: msg.key }, 'Unhandled message error'); }
     }
@@ -677,6 +708,11 @@ async function runAdminCommand(sock, cmd, msg, remoteJid, sender) {
     '?set-warnpunish': () => handleSetWarnPunish(sock, cmd, remoteJid),
     '?set-rules': () => handleSetRules(sock, cmd, remoteJid),
     '?set-antispam': () => handleSetAntiSpam(sock, cmd, remoteJid),
+    '?set-antilink': () => handleSetToggleSetting(sock, cmd, remoteJid, 'antiLink', 'antiLinkSet'),
+    '?set-antiinvite': () => handleSetToggleSetting(sock, cmd, remoteJid, 'antiInvite', 'antiInviteSet'),
+    '?set-sensitivity': () => handleSetSensitivity(sock, cmd, remoteJid),
+    '?addallowword': () => handleAddAllowWord(sock, cmd, remoteJid),
+    '?removeallowword': () => handleRemoveAllowWord(sock, cmd, remoteJid),
     '?set-welcome': () => handleSetWelcome(sock, cmd, remoteJid),
     '?set-goodbye': () => handleSetGoodbye(sock, cmd, remoteJid),
     '?purge': () => handlePurge(sock, cmd, remoteJid),
@@ -766,9 +802,15 @@ async function handleMessage(sock, msg) {
 
   if (ignored || senderExempt) return;
 
-  let badResult = checkCustomWords(text, remoteJid);
-  if (!badResult.found) badResult = checkText(text);
-  if (!badResult.found) return;
+  const linkViolation = detectLinkViolation(text, remoteJid);
+  const allowed = allowedWords.get(remoteJid);
+  const sensitivity = getSetting(remoteJid, 'sensitivity', 'normal');
+  let badResult = { found: false };
+  if (!linkViolation) {
+    badResult = checkCustomWords(text, remoteJid, allowed);
+    if (!badResult.found) badResult = checkText(text, { allowedWords: allowed, sensitivity });
+  }
+  if (!linkViolation && !badResult.found) return;
 
   let groupName = 'Unknown Group';
   try { groupName = (await getGroupMeta(sock, remoteJid)).subject || groupName; } catch (_) {}
@@ -777,10 +819,15 @@ async function handleMessage(sock, msg) {
   bumpStat(remoteJid, 'deleted');
 
   const lang = getGroupLang(remoteJid);
-  const warnMsg = t(lang, 'profanityWarn')(groupName);
-  try { await sock.sendMessage(sender, { text: warnMsg }); } catch (_) {}
-
-  addWarning(remoteJid, sender, badResult.word, 'bot');
+  if (linkViolation) {
+    const warnKey = linkViolation === 'invite' ? 'inviteWarn' : 'linkWarn';
+    try { await sock.sendMessage(sender, { text: t(lang, warnKey)(groupName) }); } catch (_) {}
+    addWarning(remoteJid, sender, linkViolation, 'bot');
+  } else {
+    const warnMsg = t(lang, 'profanityWarn')(groupName);
+    try { await sock.sendMessage(sender, { text: warnMsg }); } catch (_) {}
+    addWarning(remoteJid, sender, badResult.word, 'bot');
+  }
   await autoPunish(sock, remoteJid, sender, groupName);
 }
 
@@ -1032,12 +1079,32 @@ async function handleRemoveWord(sock, cmd, groupJid) {
   await sock.sendMessage(groupJid, { text: t(getGroupLang(groupJid), existed ? 'wordRemoved' : 'wordNotFound')(word) });
 }
 
+async function handleAddAllowWord(sock, cmd, groupJid) {
+  const word = cmd.replace(/^\?addallowword\s*/, '').trim().toLowerCase();
+  if (!word) return;
+  if (!allowedWords.has(groupJid)) allowedWords.set(groupJid, new Set());
+  allowedWords.get(groupJid).add(word);
+  saveAllowedWords();
+  await sock.sendMessage(groupJid, { text: t(getGroupLang(groupJid), 'allowWordAdded')(word) });
+}
+
+async function handleRemoveAllowWord(sock, cmd, groupJid) {
+  const word = cmd.replace(/^\?removeallowword\s*/, '').trim().toLowerCase();
+  if (!word) return;
+  const set = allowedWords.get(groupJid);
+  const existed = set?.delete(word);
+  if (existed) { saveAllowedWords(); if (set.size === 0) allowedWords.delete(groupJid); }
+  await sock.sendMessage(groupJid, { text: t(getGroupLang(groupJid), existed ? 'allowWordRemoved' : 'allowWordNotFound')(word) });
+}
+
 async function handleSettings(sock, groupJid) {
   const lang = getGroupLang(groupJid);
   const s = groupSettings.get(groupJid) || {};
   const banCount = bannedUsers.get(groupJid)?.size || 0;
   const muteCount = mutedUsers.get(groupJid)?.size || 0;
   const customCount = customBadwords.get(groupJid)?.size || 0;
+  const allowedCount = allowedWords.get(groupJid)?.size || 0;
+  const sensitivity = s.sensitivity || 'normal';
   const warnLimit = s.warnLimit ?? DEFAULT_WARN_LIMIT;
   const antiSpam = s.antiSpam !== false;
   const welcome = s.welcome || '-';
@@ -1049,7 +1116,11 @@ async function handleSettings(sock, groupJid) {
   const decay = decayDays > 0 ? `${decayDays}d` : '-';
   const rules = (s.rules || '').trim() || '-';
   const msg = t(lang, 'settingsDisplay')(langName, lang, warnLimit, punish, punishDur, antiSpam ? 'ON' : 'OFF', banCount, muteCount, customCount, ignoredCount, welcome, s.goodbye || '-')
-    + '\n' + t(lang, 'settingsExtra')(decay, rules);
+    + '\n' + t(lang, 'settingsExtra')(decay, rules)
+    + `\n*Sensitivity:* ${sensitivity}`
+    + `\n*Anti-link:* ${s.antiLink ? 'ON' : 'OFF'}`
+    + `\n*Anti-invite:* ${s.antiInvite ? 'ON' : 'OFF'}`
+    + `\n*Allowed words:* ${allowedCount}`;
   await sock.sendMessage(groupJid, { text: msg });
 }
 
@@ -1116,6 +1187,26 @@ async function handleSetAntiSpam(sock, cmd, groupJid) {
   if (!on && !off) return;
   setSetting(groupJid, 'antiSpam', on);
   await sock.sendMessage(groupJid, { text: t(getGroupLang(groupJid), 'antiSpamSet')(on ? 'ON' : 'OFF') });
+}
+
+async function handleSetToggleSetting(sock, cmd, groupJid, key, translationKey) {
+  const val = cmd.replace(/^\?\S+\s*/, '').trim().toLowerCase();
+  const on = val === 'on' || val === 'true' || val === '1';
+  const off = val === 'off' || val === 'false' || val === '0';
+  if (!on && !off) return;
+  setSetting(groupJid, key, on);
+  await sock.sendMessage(groupJid, { text: t(getGroupLang(groupJid), translationKey)(on ? 'ON' : 'OFF') });
+}
+
+async function handleSetSensitivity(sock, cmd, groupJid) {
+  const lang = getGroupLang(groupJid);
+  const val = cmd.replace(/^\?set-sensitivity\s*/, '').trim().toLowerCase();
+  if (!['low', 'normal', 'strict'].includes(val)) {
+    await sock.sendMessage(groupJid, { text: t(lang, 'sensitivityInvalid') });
+    return;
+  }
+  setSetting(groupJid, 'sensitivity', val);
+  await sock.sendMessage(groupJid, { text: t(lang, 'sensitivitySet')(val) });
 }
 
 async function handleSetWelcome(sock, cmd, groupJid) {
@@ -1186,6 +1277,7 @@ async function handleExport(sock, groupJid) {
     banned: [...(bannedUsers.get(groupJid) || [])],
     ignored: [...(ignoredUsers.get(groupJid) || [])],
     customWords: [...(customBadwords.get(groupJid) || [])],
+    allowedWords: [...(allowedWords.get(groupJid) || [])],
     customCommands: customCommands.get(groupJid) || [],
   };
   const code = Buffer.from(JSON.stringify(data)).toString('base64');
@@ -1204,6 +1296,7 @@ async function handleImport(sock, cmd, groupJid) {
     if (data.banned) { bannedUsers.set(groupJid, new Set(data.banned)); saveBannedUsers(); }
     if (data.ignored) { ignoredUsers.set(groupJid, new Set(data.ignored)); saveIgnored(); }
     if (data.customWords) { customBadwords.set(groupJid, new Set(data.customWords)); saveCustomBadwords(); }
+    if (data.allowedWords) { allowedWords.set(groupJid, new Set(data.allowedWords)); saveAllowedWords(); }
     if (data.customCommands) { customCommands.set(groupJid, data.customCommands); saveCustomCommands(); }
     saveSettings();
     await sock.sendMessage(groupJid, { text: t(getGroupLang(groupJid), 'imported') });
@@ -1282,6 +1375,7 @@ loadGroupLangs();
 loadMutes();
 loadWarnings();
 loadCustomBadwords();
+loadAllowedWords();
 loadSettings();
 loadCustomCommands();
 loadStats();

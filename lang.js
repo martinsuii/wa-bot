@@ -102,6 +102,9 @@ const translations = {
     wordAdded: (word) => `Added "${word}" to the group badword list.`,
     wordRemoved: (word) => `Removed "${word}" from the group badword list.`,
     wordNotFound: (word) => `"${word}" is not in the group badword list.`,
+    allowWordAdded: (word) => `Added "${word}" to the group allowed word list.`,
+    allowWordRemoved: (word) => `Removed "${word}" from the group allowed word list.`,
+    allowWordNotFound: (word) => `"${word}" is not in the group allowed word list.`,
     settingsDisplay: (langName, langCode, warnLimit, punish, punishDur, antiSpam, banCount, muteCount, customCount, ignoredCount, welcome, goodbye) =>
       '⚙ *Group Settings*\n\n' +
       `*Language:* ${langName} (${langCode})\n` +
@@ -122,6 +125,14 @@ const translations = {
     autoMuteDm: (groupName, count, limit, duration) => `You have been auto-muted in *${groupName}* for *${duration}* after reaching *${count}/${limit}* warnings.`,
     autoMuted: (user, count, limit, duration) => `Auto-muted @${user} for *${duration}* after reaching *${count}/${limit}* warnings.`,
     antiSpamSet: (val) => `Anti-spam set to *${val}*.`,
+    antiLinkSet: (val) => `Anti-link set to *${val}*.`,
+    antiInviteSet: (val) => `Anti-invite set to *${val}*.`,
+    sensitivitySet: (val) => `Profanity sensitivity set to *${val}*.`,
+    sensitivityInvalid: 'Invalid value. Use: ?set-sensitivity low|normal|strict',
+    linkWarn: (groupName) =>
+      `⚠️ *Links not allowed*\n\nYour message in *${groupName}* contained a link and was deleted.`,
+    inviteWarn: (groupName) =>
+      `⚠️ *Group invites not allowed*\n\nYour message in *${groupName}* contained a WhatsApp invite link and was deleted.`,
     welcomeSet: (msg) => `Welcome message set to: "${msg}"\nUse {user} as placeholder for the new member.`,
     goodbyeSet: (msg) => `Goodbye message set to: "${msg}"\nUse {user} as placeholder. Only shown when users leave voluntarily.`,
     ignored: (nameList) => `Now ignoring ${nameList}. Their messages won't be checked for profanity.`,

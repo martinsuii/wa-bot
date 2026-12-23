@@ -6,6 +6,8 @@ A WhatsApp moderation bot built with [Baileys](https://github.com/WhiskeySockets
 
 - **Profanity filtering** — Auto-deletes messages containing bad words in 20+ languages, with suffix/prefix evasion detection and leet-speak normalization
 - **Custom badwords** — Per-group word lists via `?addword`/`?removeword`
+- **Per-group allowlist & sensitivity** — Exempt words with `?addallowword`; tune detection with `?set-sensitivity low|normal|strict`
+- **Anti-link / anti-invite** — Optional deletion of links and WhatsApp invite links (`?set-antilink`, `?set-antiinvite`)
 - **Warnings system** — Tracks warnings per user, auto-bans after reaching the limit (configurable)
 - **Anti-spam** — Auto-mutes users sending 5+ messages in 5 seconds
 - **Admin commands** — Warn, kick, ban, unban, mute, unmute via @mention or by replying to the target
@@ -58,6 +60,11 @@ Targets can be given with an @mention **or** by replying to the user's message.
 | `?admins` | List the group's admins |
 | `?addword <word>` | Add a group-specific badword |
 | `?removeword <word>` | Remove a group-specific badword |
+| `?addallowword <word>` | Exempt a word from profanity detection in this group |
+| `?removeallowword <word>` | Remove a word from the group allowlist |
+| `?set-sensitivity low\|normal\|strict` | Profanity matching sensitivity (default: normal) |
+| `?set-antilink on\|off` | Delete messages containing links |
+| `?set-antiinvite on\|off` | Delete messages containing WhatsApp invite links |
 | `?set-lang <code>` | Set bot language for this group |
 | `?set-warnlimit <n>` | Set warning limit before auto-punish (default: 3) |
 | `?set-warndecay <days>` | Warnings expire after N days (0 = never) |
@@ -78,6 +85,7 @@ All data stored in `./data/`:
 - `mutes.json` — Active mutes
 - `warnings.json` — Warning history
 - `custom_words.json` — Per-group custom badwords
+- `allowed_words.json` — Per-group allowed words (moderation exemptions)
 - `settings.json` — Group settings (warn limit/decay, anti-spam, welcome, rules, ...)
 - `langs.json` — Group language preferences
 - `ignored.json` — Users exempt from moderation

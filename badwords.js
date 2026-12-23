@@ -430,41 +430,98 @@ const benignWords = new Set([
   'spicily', 'putamen', 'culotte', 'heebie', 'wankel', 'slutsky',
 ]);
 
-function checkText(text) {
+const compactBadByLength = new Map();
+const multiWordBad = [];
+for (const bad of badWords) {
+  const folded = stripDiacritics(bad);
+  if (bad.includes(' ')) {
+    const compactBad = folded.replace(/[^a-z]/g, '');
+    if (compactBad.length >= 4) multiWordBad.push({ word: bad, compact: compactBad });
+    continue;
+  }
+  const compactBad = folded.replace(/[^a-z]/g, '');
+  if (compactBad.length < 4) continue;
+  if (!compactBadByLength.has(compactBad.length)) compactBadByLength.set(compactBad.length, new Set());
+  compactBadByLength.get(compactBad.length).add(compactBad);
+}
+const affixLengths = [...compactBadByLength.keys()].sort((a, b) => a - b);
+
+function normalizeAllowedWord(word) {
+  if (typeof word !== 'string') return '';
+  return stripDiacritics(normalizeWord(word.toLowerCase())).trim();
+}
+
+/**
+ * Check a message for profanity.
+ * options.sensitivity: 'low' (exact words only), 'normal' (default, prefix/suffix
+ *   evasion up to 3 extra chars), or 'strict' (up to 6 extra chars + substrings).
+ * options.allowedWords: iterable of per-group allowed words to ignore.
+ */
+function checkText(text, options = {}) {
   if (!text) return { found: false };
+
+  const sensitivity = ['low', 'normal', 'strict'].includes(options.sensitivity)
+    ? options.sensitivity
+    : 'normal';
+  const allowed = new Set();
+  let allowedSource = options.allowedWords;
+  if (allowedSource && !(allowedSource instanceof Set) && !Array.isArray(allowedSource)) {
+    try { allowedSource = [...allowedSource]; } catch (_) { allowedSource = []; }
+  }
+  if (allowedSource) {
+    for (const word of allowedSource) {
+      const normalizedAllowed = normalizeAllowedWord(word);
+      if (normalizedAllowed) allowed.add(normalizedAllowed);
+    }
+  }
 
   const cleaned = text.toLowerCase().replace(/[\u200B-\u200D\uFEFF]/g, '');
   const normalized = stripDiacritics(normalizeWord(cleaned));
 
   const words = normalized.split(/[\s\-_.,!?;:'"()\[\]{}<>\/\\|@#$%^&*+=~`\u2000-\u206F]+/)
-    .filter(w => w.length > 0);
+    .filter(w => w.length > 0)
+    .filter(w => !benignWords.has(w) && !allowed.has(w));
 
   for (const word of words) {
-    if (benignWords.has(word)) continue;
     if (foldedBadWords.has(word)) {
       return { found: true, word };
     }
   }
 
-  for (const word of words) {
-    if (word.length < 3 || benignWords.has(word)) continue;
-    for (const bad of foldedBadWords) {
-      if (bad.includes(' ')) continue;
-      const compactBad = bad.replace(/[^a-z]/g, '');
-      if (compactBad.length < 4) continue;
-      if (word.length > compactBad.length + 3) continue;
-      if (word.startsWith(compactBad) || word.endsWith(compactBad)) {
-        return { found: true, word: bad };
+  if (sensitivity !== 'low') {
+    const extra = sensitivity === 'strict' ? 6 : 3;
+    for (const word of words) {
+      if (word.length < 4) continue;
+      for (const len of affixLengths) {
+        if (len > word.length) break;
+        if (word.length > len + extra) continue;
+        const set = compactBadByLength.get(len);
+        const prefix = word.slice(0, len);
+        if (set.has(prefix)) return { found: true, word: prefix };
+        const suffix = word.slice(-len);
+        if (set.has(suffix)) return { found: true, word: suffix };
+      }
+    }
+
+    const compact = normalized.replace(/[^a-z]/g, '');
+    for (const { word, compact: compactBad } of multiWordBad) {
+      if (compact.includes(compactBad)) {
+        return { found: true, word };
       }
     }
   }
 
-  const compact = normalized.replace(/[^a-z]/g, '');
-  for (const bad of badWords) {
-    if (!bad.includes(' ')) continue;
-    const compactBad = bad.replace(/[^a-z]/g, '');
-    if (compactBad.length >= 4 && compact.includes(compactBad)) {
-      return { found: true, word: bad };
+  if (sensitivity === 'strict') {
+    for (const word of words) {
+      if (word.length < 4) continue;
+      for (const len of affixLengths) {
+        if (len > word.length) break;
+        const set = compactBadByLength.get(len);
+        for (let i = 0; i + len <= word.length; i++) {
+          const piece = word.slice(i, i + len);
+          if (set.has(piece)) return { found: true, word: piece };
+        }
+      }
     }
   }
 

@@ -359,6 +359,11 @@ function sanitizeImportSettings(input) {
   }
 
   if (typeof input.antiSpam === 'boolean') out.antiSpam = input.antiSpam;
+  if (typeof input.antiLink === 'boolean') out.antiLink = input.antiLink;
+  if (typeof input.antiInvite === 'boolean') out.antiInvite = input.antiInvite;
+  if (typeof input.sensitivity === 'string' && ['low', 'normal', 'strict'].includes(input.sensitivity)) {
+    out.sensitivity = input.sensitivity;
+  }
 
   for (const key of ['welcome', 'goodbye', 'rules']) {
     if (typeof input[key] === 'string') out[key] = input[key].slice(0, MAX_IMPORT_TEXT);
@@ -429,7 +434,7 @@ function sanitizeImportPayload(data, validLangs = []) {
     if (typeof data.lang !== 'string' || !validLangs.includes(data.lang)) return null;
     out.lang = data.lang;
   }
-  for (const field of ['banned', 'ignored', 'customWords']) {
+  for (const field of ['banned', 'ignored', 'customWords', 'allowedWords']) {
     if (data[field] !== undefined) {
       const list = sanitizeStringList(data[field]);
       if (!list) return null;

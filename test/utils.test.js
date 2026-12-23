@@ -217,6 +217,18 @@ test('checkText ignores benign words that contain short bad words', () => {
   }
 });
 
+test('checkText supports sensitivity levels and per-group allowlists', () => {
+  assert.equal(checkText('fuckface').found, false);
+  assert.equal(checkText('fuckface', { sensitivity: 'strict' }).found, true);
+  assert.equal(checkText('fucking', { sensitivity: 'normal' }).found, true);
+  assert.equal(checkText('fucking', { sensitivity: 'low' }).found, false);
+  assert.equal(checkText('fuck', { sensitivity: 'low' }).found, true);
+  assert.equal(checkText('scunthorpe', { sensitivity: 'strict' }).found, true);
+  assert.equal(checkText('scunthorpe', { sensitivity: 'strict', allowedWords: new Set(['scunthorpe']) }).found, false);
+  assert.equal(checkText('fuck', { allowedWords: ['fuck'] }).found, false);
+  assert.equal(checkText('fuck', { allowedWords: ['fucking'] }).found, true);
+});
+
 test('sanitizeImportPayload whitelists settings and validates lists/commands', () => {
   const valid = sanitizeImportPayload({
     lang: 'cs',
@@ -226,6 +238,9 @@ test('sanitizeImportPayload whitelists settings and validates lists/commands', (
       warnPunish: 'mute',
       warnPunishDuration: 300000,
       antiSpam: false,
+      antiLink: true,
+      antiInvite: true,
+      sensitivity: 'strict',
       welcome: 'hi {user}',
       goodbye: 'bye',
       rules: 'be nice',
@@ -234,6 +249,7 @@ test('sanitizeImportPayload whitelists settings and validates lists/commands', (
     banned: ['123@s.whatsapp.net', '', 42, ' 456@s.whatsapp.net '],
     ignored: ['789@lid'],
     customWords: ['foo'],
+    allowedWords: ['bar', ''],
     customCommands: [{
       prefix: '!',
       name: ' hello ',
@@ -254,12 +270,16 @@ test('sanitizeImportPayload whitelists settings and validates lists/commands', (
     warnPunish: 'mute',
     warnPunishDuration: 300000,
     antiSpam: false,
+    antiLink: true,
+    antiInvite: true,
+    sensitivity: 'strict',
     welcome: 'hi {user}',
     goodbye: 'bye',
     rules: 'be nice',
   });
   assert.equal(valid.lang, 'cs');
   assert.deepEqual(valid.banned, ['123@s.whatsapp.net', '456@s.whatsapp.net']);
+  assert.deepEqual(valid.allowedWords, ['bar']);
   assert.deepEqual(valid.customCommands, [{
     prefix: '!',
     name: 'hello',

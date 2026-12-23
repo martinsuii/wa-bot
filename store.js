@@ -18,6 +18,7 @@ const LANGS_FILE = path.join(DATA_DIR, 'langs.json');
 const MUTES_FILE = path.join(DATA_DIR, 'mutes.json');
 const WARNINGS_FILE = path.join(DATA_DIR, 'warnings.json');
 const CUSTOM_WORDS_FILE = path.join(DATA_DIR, 'custom_words.json');
+const ALLOWED_WORDS_FILE = path.join(DATA_DIR, 'allowed_words.json');
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
 const IGNORED_FILE = path.join(DATA_DIR, 'ignored.json');
 const CUSTOM_COMMANDS_FILE = path.join(DATA_DIR, 'custom_commands.json');
@@ -32,6 +33,7 @@ const groupLangs = new Map();
 const mutedUsers = new Map();
 const warnings = new Map();
 const customBadwords = new Map();
+const allowedWords = new Map();
 const groupSettings = new Map();
 const ignoredUsers = new Map();
 const groupStats = new Map();
@@ -259,6 +261,20 @@ function saveCustomBadwords() {
   });
 }
 
+function loadAllowedWords() {
+  const data = loadJson(ALLOWED_WORDS_FILE, 'allowed words');
+  for (const [gJid, words] of Object.entries(data)) {
+    if (Array.isArray(words)) allowedWords.set(gJid, new Set(words));
+  }
+}
+function saveAllowedWords() {
+  saveJson(ALLOWED_WORDS_FILE, 'allowed words', () => {
+    const data = {};
+    for (const [gJid, words] of allowedWords) data[gJid] = [...words];
+    return data;
+  });
+}
+
 function loadSettings() {
   const data = loadJson(SETTINGS_FILE, 'group settings');
   for (const [gJid, settings] of Object.entries(data)) {
@@ -336,6 +352,7 @@ module.exports = {
   mutedUsers,
   warnings,
   customBadwords,
+  allowedWords,
   groupSettings,
   ignoredUsers,
   groupStats,
@@ -363,6 +380,8 @@ module.exports = {
   pruneWarnings,
   loadCustomBadwords,
   saveCustomBadwords,
+  loadAllowedWords,
+  saveAllowedWords,
   loadSettings,
   saveSettings,
   getSetting,
