@@ -18,6 +18,7 @@ const {
   stripDevice,
   sameJid,
   findCustomCommandFor,
+  commandToken,
   isPrivateIp,
   isBlockedHostname,
   isParticipantMatch,
@@ -87,13 +88,14 @@ test('parseDuration parses supported units and defaults to minutes', () => {
   assert.equal(parseDuration(' 7M '), 420_000);
   assert.equal(parseDuration('abc'), null);
   assert.equal(parseDuration(''), null);
-  assert.equal(parseDuration('1h'), null);
+  assert.equal(parseDuration('1h'), 3_600_000);
 });
 
 test('formatDuration renders compact durations', () => {
   assert.equal(formatDuration(30_000), '30s');
   assert.equal(formatDuration(300_000), '5m');
   assert.equal(formatDuration(172_800_000), '2d');
+  assert.equal(formatDuration(3_600_000), '1h');
 });
 
 test('renderTemplate substitutes known keys only', () => {
@@ -117,6 +119,13 @@ test('storeFetchResult flattens JSON and keeps the raw body', () => {
   storeFetchResult(raw, 'not json', 'body');
   assert.equal(raw.body, 'not json');
   assert.equal(raw.result, 'not json');
+
+  const reserved = { user: 'alice', args: 'original', mention: 'jid', result: '' };
+  storeFetchResult(reserved, '{"user":"evil","args":"changed","status":"ok"}', 'user');
+  assert.equal(reserved.user, 'alice');
+  assert.equal(reserved.args, 'original');
+  assert.equal(reserved.status, 'ok');
+  assert.equal(reserved.result, '{"user":"evil","args":"changed","status":"ok"}');
 });
 
 test('JID helpers ignore device suffixes', () => {
@@ -191,4 +200,87 @@ test('canonicalParticipantJid maps LID senders to a phone JID when known', () =>
   // Unknown JIDs pass through unchanged.
   assert.equal(canonicalParticipantJid(meta, '555@lid'), '555@lid');
   assert.equal(canonicalParticipantJid(null, '555@lid'), '555@lid');
+});
+
+const { sanitizeImportPayload } = require('../utils');
+const { checkText } = require('../badwords');
+
+test('checkText ignores benign words that contain short bad words', () => {
+  for (const word of ['cockpit', 'peacock', 'dickens', 'pussycat', 'shitake',
+    'belly', 'bellow', 'prickly', 'shore', 'grape', 'drape', 'spice', 'putamen',
+    'culotte', 'heebie', 'wankel']) {
+    assert.equal(checkText(word).found, false, `${word} should not be flagged`);
+  }
+  for (const word of ['fucking', 'shitty', 'cock', 'rape']) {
+    assert.equal(checkText(word).found, true, `${word} should be flagged`);
+  }
+});
+
+test('sanitizeImportPayload whitelists settings and validates lists/commands', () => {
+  const valid = sanitizeImportPayload({
+    lang: 'cs',
+    settings: {
+      warnLimit: 2,
+      warnDecayDays: 7,
+      warnPunish: 'mute',
+      warnPunishDuration: 300000,
+      antiSpam: false,
+      welcome: 'hi {user}',
+      goodbye: 'bye',
+      rules: 'be nice',
+      evil: 'ignored',
+    },
+    banned: ['123@s.whatsapp.net', '', 42, ' 456@s.whatsapp.net '],
+    ignored: ['789@lid'],
+    customWords: ['foo'],
+    customCommands: [{
+      prefix: '!',
+      name: ' hello ',
+      adminOnly: 1,
+      steps: [
+        { type: 'reply', text: 'hi' },
+        { type: 'webfetch', url: 'https://example.com', var: 'weather' },
+        { type: 'webfetch', url: 'https://example.com', var: '__proto__' },
+        { type: 'command', command: '?rules' },
+        { type: 'evil', text: 'drop' },
+      ],
+    }],
+  }, ['en', 'cs']);
+
+  assert.deepEqual(valid.settings, {
+    warnLimit: 2,
+    warnDecayDays: 7,
+    warnPunish: 'mute',
+    warnPunishDuration: 300000,
+    antiSpam: false,
+    welcome: 'hi {user}',
+    goodbye: 'bye',
+    rules: 'be nice',
+  });
+  assert.equal(valid.lang, 'cs');
+  assert.deepEqual(valid.banned, ['123@s.whatsapp.net', '456@s.whatsapp.net']);
+  assert.deepEqual(valid.customCommands, [{
+    prefix: '!',
+    name: 'hello',
+    adminOnly: true,
+    steps: [
+      { type: 'reply', text: 'hi' },
+      { type: 'webfetch', url: 'https://example.com', var: 'weather' },
+      { type: 'webfetch', url: 'https://example.com', var: '' },
+      { type: 'command', command: '?rules' },
+    ],
+  }]);
+
+  assert.equal(sanitizeImportPayload(null, ['en']), null);
+  assert.equal(sanitizeImportPayload({ settings: 'bad' }, ['en']), null);
+  assert.equal(sanitizeImportPayload({ lang: 'xx' }, ['en']), null);
+  assert.equal(sanitizeImportPayload({ banned: 'not-array' }, ['en']), null);
+  assert.equal(sanitizeImportPayload({ customCommands: {} }, ['en']), null);
+});
+
+test('commandToken extracts the exact command name without prefix matching', () => {
+  assert.equal(commandToken('?warn @user spam'), '?warn');
+  assert.equal(commandToken('  ?rules  '), '?rules');
+  assert.equal(commandToken('?warnfoo @user'), '?warnfoo');
+  assert.equal(commandToken(''), '');
 });

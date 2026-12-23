@@ -50,7 +50,7 @@ Targets can be given with an @mention **or** by replying to the user's message.
 | `?ban @user` | Ban the user (auto-reject rejoin) |
 | `?unban @user` | Remove the ban on the user |
 | `?unban all` | Clear the whole ban list for this group |
-| `?mute @user <time> [s\|m\|d]` | Auto-delete user's messages for duration |
+| `?mute @user <time> [s\|m\|h\|d]` | Auto-delete user's messages for duration |
 | `?unmute @user` | Remove the mute |
 | `?admins` | List the group's admins |
 | `?addword <word>` | Add a group-specific badword |

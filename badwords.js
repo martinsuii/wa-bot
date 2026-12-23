@@ -414,6 +414,22 @@ function stripDiacritics(str) {
 
 const foldedBadWords = new Set([...badWords].map(stripDiacritics));
 
+// Common words that legitimately start/end with a short bad word. Without this
+// list the prefix/suffix evasion check flags words like "cockpit" or "grape".
+const benignWords = new Set([
+  'cockpit', 'cockpits', 'peacock', 'peacocks', 'cockatoo', 'cockatoos',
+  'cockney', 'cocker', 'cockerel', 'cockerels', 'hancock', 'babcock',
+  'woodcock', 'shuttlecock', 'stopcock', 'gamecock', 'weathercock',
+  'dickens', 'dickensian', 'dickey', 'dickie', 'pussycat', 'pussycats',
+  'pussywillow', 'shitake', 'shiitake', 'prickly', 'prickles', 'prickle',
+  'bellow', 'bellows', 'bellowed', 'bellowing', 'belly', 'bellies',
+  'bellflower', 'bellwether', 'bellman', 'bellboy', 'bellhop', 'bellicose',
+  'belligerent', 'shore', 'shores', 'ashore', 'seashore', 'offshore',
+  'onshore', 'drape', 'drapes', 'draped', 'grape', 'grapes', 'scrape',
+  'scrapes', 'scraped', 'spice', 'spicy', 'spiced', 'spices', 'spicier',
+  'spicily', 'putamen', 'culotte', 'heebie', 'wankel', 'slutsky',
+]);
+
 function checkText(text) {
   if (!text) return { found: false };
 
@@ -424,13 +440,14 @@ function checkText(text) {
     .filter(w => w.length > 0);
 
   for (const word of words) {
+    if (benignWords.has(word)) continue;
     if (foldedBadWords.has(word)) {
       return { found: true, word };
     }
   }
 
   for (const word of words) {
-    if (word.length < 3) continue;
+    if (word.length < 3 || benignWords.has(word)) continue;
     for (const bad of foldedBadWords) {
       if (bad.includes(' ')) continue;
       const compactBad = bad.replace(/[^a-z]/g, '');
