@@ -96,7 +96,7 @@ Set `LOG_LEVEL` (default `info`) to change log verbosity.
 via the config generator on the documentation site, or with `?import`.
 
 On first run a `wa-bot.config.json` file is created in the project root (it is
-gitignored). Long random API keys are generated automatically.
+gitignored). It contains no API keys.
 
 ```json
 {
@@ -106,22 +106,31 @@ gitignored). Long random API keys are generated automatically.
     "enabled": false,
     "host": "127.0.0.1",
     "port": 3000,
-    "basePath": "/",
-    "apiKey": "<64-char hex key>"
+    "basePath": "/"
   },
   "api": {
     "enabled": false,
     "host": "127.0.0.1",
     "port": 3001,
-    "basePath": "/api",
-    "apiKey": "<64-char hex key>"
+    "basePath": "/api"
   }
 }
 ```
 
+API keys are generated separately with the Python tool in the project root:
+
+```bash
+python3 generate_keys.py
+```
+
+It prints the Web UI key and the API key, and stores them in `.wa-bot-keys.json`
+(mode 0600, gitignored). The bot only reads that file; keys are never stored in
+`wa-bot.config.json` and cannot be edited from the Web UI or API. Run the tool
+again to rotate both keys.
+
 - **`ownerJid`** — Send `!whoami` to the bot in a DM to get your WhatsApp ID, then paste it here. The bot will never warn, kick, ban, mute or auto-moderate this JID.
-- **`webui`** — Optional dashboard at `http://<host>:<port><basePath>/`. Log in with `webui.apiKey`. Its API lives under `<basePath>/api/...` with the same key.
-- **`api`** — Optional standalone JSON API at `http://<host>:<port><basePath>/` using `api.apiKey`. Both servers may share a host/port; requests are matched by path and key.
+- **`webui`** — Optional dashboard at `http://<host>:<port><basePath>/`. Log in with `webuiApiKey` from `.wa-bot-keys.json`. Its API lives under `<basePath>/api/...` with the same key.
+- **`api`** — Optional standalone JSON API at `http://<host>:<port><basePath>/` using `apiApiKey`. Both servers may share a host/port; requests are matched by path and key.
 - **`groupApproval`** — When enabled and Web UI or API is enabled, newly added groups stay `pending` until approved in the Web UI/API. Moderation is paused for pending groups. Rejecting a group makes the bot leave immediately, and it auto-leaves if added again later. Groups the bot was already in before the first run are approved automatically.
 
 All Web UI and API values (including ports, bind hosts, base paths, keys and

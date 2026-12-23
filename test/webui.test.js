@@ -8,7 +8,12 @@ const path = require('path');
 const net = require('net');
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-bot-webui-'));
+const keysFile = path.join(tmpDir, '.wa-bot-keys.json');
+const testWebKey = 'c'.repeat(64);
+const testApiKey = 'd'.repeat(64);
+fs.writeFileSync(keysFile, JSON.stringify({ webuiApiKey: testWebKey, apiApiKey: testApiKey }));
 process.env.WA_BOT_CONFIG = path.join(tmpDir, 'wa-bot.config.json');
+process.env.WA_BOT_KEYS_FILE = keysFile;
 process.env.WA_BOT_GROUPS_FILE = path.join(tmpDir, 'groups.json');
 process.env.WA_BOT_NO_PRETTY = '1';
 
@@ -68,12 +73,13 @@ test('web UI and API authenticate, serve page, and manage groups', async (t) => 
   const noKey = await fetch(`${base}/api/status`);
   assert.equal(noKey.status, 401);
 
-  const headers = { 'X-API-Key': cfg.webui.apiKey };
+  const headers = { 'X-API-Key': testWebKey };
   const status = await fetch(`${base}/api/status`, { headers });
   assert.equal(status.status, 200);
   const statusJson = await status.json();
   assert.equal(statusJson.ok, true);
   assert.equal(statusJson.connected, true);
+  assert.equal(statusJson.keysConfigured, true);
 
   const groups = await fetch(`${base}/api/groups`, { headers });
   assert.equal(groups.status, 200);

@@ -3,3 +3,4 @@ auth/
 data/
 *.log
 wa-bot.config.json
+.wa-bot-keys.json

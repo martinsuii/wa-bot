@@ -99,10 +99,12 @@ async function handleApi(endpoint, req, res, url) {
   if (method === 'GET' && (endpoint === '/status' || endpoint === '/health')) {
     let status = {};
     try { status = callbacks.getStatus?.() || {}; } catch (_) {}
+    const keys = configModule.getKeys();
     sendJson(res, 200, {
       ok: true,
       ...status,
       approvalEnforced: approvalEnforced(),
+      keysConfigured: !!(keys.webuiApiKey && keys.apiApiKey),
       configFile: configModule.CONFIG_FILE,
     });
     return;
@@ -206,17 +208,18 @@ async function handleRequest(entry, req, res) {
     }
   }
 
+  const keys = configModule.getKeys();
   const candidates = [];
   if (entry.webui) {
     candidates.push({
       base: joinPath(configModule.normalizeBasePath(entry.webui.basePath, '/'), 'api'),
-      key: entry.webui.apiKey,
+      key: keys.webuiApiKey,
     });
   }
   if (entry.api) {
     candidates.push({
       base: configModule.normalizeBasePath(entry.api.basePath, '/api'),
-      key: entry.api.apiKey,
+      key: keys.apiApiKey,
     });
   }
 
@@ -246,7 +249,15 @@ function stop() {
 
 function reload() {
   stop();
+  configModule.reloadKeys();
   const cfg = configModule.getConfig();
+  const keys = configModule.getKeys();
+  if (cfg.webui?.enabled && !keys.webuiApiKey) {
+    logger.warn('Web UI is enabled but .wa-bot-keys.json has no webuiApiKey; run python3 generate_keys.py');
+  }
+  if (cfg.api?.enabled && !keys.apiApiKey) {
+    logger.warn('API is enabled but .wa-bot-keys.json has no apiApiKey; run python3 generate_keys.py');
+  }
   const listeners = new Map();
 
   const add = (kind) => {
@@ -347,7 +358,7 @@ const PAGE_HTML = `<!doctype html>
 <div id="login">
   <div class="card box">
     <h2>WA Mod Bot Control Panel</h2>
-    <p class="muted">Enter the Web UI API key from <span class="mono">wa-bot.config.json</span>.</p>
+    <p class="muted">Enter the Web UI API key printed by <span class="mono">generate_keys.py</span>.</p>
     <div class="row" style="margin-top:12px">
       <input id="keyInput" type="password" placeholder="API key" style="flex:1" autocomplete="off">
       <button class="primary" id="loginBtn">Unlock</button>
@@ -411,7 +422,6 @@ const PAGE_HTML = `<!doctype html>
           <label class="field">Host <input id="cfgWebHost" type="text"></label>
           <label class="field">Port <input id="cfgWebPort" type="number" min="1" max="65535"></label>
           <label class="field">Base path <input id="cfgWebPath" type="text" placeholder="/"></label>
-          <label class="field">API key <input id="cfgWebKey" type="text"></label>
         </div>
 
         <h3 style="font-size:13px; color:var(--muted); margin:18px 0 8px">API</h3>
@@ -420,8 +430,8 @@ const PAGE_HTML = `<!doctype html>
           <label class="field">Host <input id="cfgApiHost" type="text"></label>
           <label class="field">Port <input id="cfgApiPort" type="number" min="1" max="65535"></label>
           <label class="field">Base path <input id="cfgApiPath" type="text" placeholder="/api"></label>
-          <label class="field">API key <input id="cfgApiKey" type="text"></label>
         </div>
+        <p class="muted" style="margin-bottom:0">API keys are generated and stored by <span class="mono">generate_keys.py</span> in <span class="mono">.wa-bot-keys.json</span> (gitignored) and cannot be edited here.</p>
 
         <div class="row" style="margin-top:16px">
           <button class="primary" type="submit">Save configuration</button>
@@ -593,12 +603,10 @@ const PAGE_HTML = `<!doctype html>
     $('cfgWebHost').value = cfg.webui.host;
     $('cfgWebPort').value = cfg.webui.port;
     $('cfgWebPath').value = cfg.webui.basePath;
-    $('cfgWebKey').value = cfg.webui.apiKey;
     $('cfgApiEnabled').checked = !!cfg.api.enabled;
     $('cfgApiHost').value = cfg.api.host;
     $('cfgApiPort').value = cfg.api.port;
     $('cfgApiPath').value = cfg.api.basePath;
-    $('cfgApiKey').value = cfg.api.apiKey;
   }
 
   function refreshAll() {
@@ -624,24 +632,18 @@ const PAGE_HTML = `<!doctype html>
         enabled: $('cfgWebEnabled').checked,
         host: $('cfgWebHost').value.trim(),
         port: Number($('cfgWebPort').value),
-        basePath: $('cfgWebPath').value.trim(),
-        apiKey: $('cfgWebKey').value.trim()
+        basePath: $('cfgWebPath').value.trim()
       },
       api: {
         enabled: $('cfgApiEnabled').checked,
         host: $('cfgApiHost').value.trim(),
         port: Number($('cfgApiPort').value),
-        basePath: $('cfgApiPath').value.trim(),
-        apiKey: $('cfgApiKey').value.trim()
+        basePath: $('cfgApiPath').value.trim()
       }
     };
     $('cfgMsg').textContent = 'Saving...';
     api('PUT', 'config', cfg).then(function (res) {
       $('cfgMsg').textContent = 'Saved. Reloading server...';
-      if (res.config && res.config.webui && res.config.webui.apiKey) {
-        key = res.config.webui.apiKey;
-        localStorage.setItem(KEY_STORAGE, key);
-      }
       toast('Configuration saved');
       setTimeout(function () { location.reload(); }, 900);
     }).catch(function (err) {
