@@ -15,6 +15,8 @@ A WhatsApp moderation bot built with [Baileys](https://github.com/WhiskeySockets
 - **Multi-language** — 8 languages supported (per-group setting)
 - **Welcome messages** — Configurable welcome text for new members
 - **Persistence** — All settings, bans, mutes, warnings and stats survive restarts (atomic, debounced writes)
+- **Bot owner protection** — A JID configured as `ownerJid` cannot be warned, kicked, banned or muted
+- **Optional Web UI / API** — Authenticated control panel to edit config and approve/reject groups the bot was added to
 
 ## Installation
 
@@ -33,6 +35,7 @@ On first run, scan the QR code with WhatsApp (Linked Devices) to pair. Credentia
 | Command | Description |
 |---------|-------------|
 | `!ping` | Test if the bot is alive |
+| `!whoami` | Reply with your WhatsApp JID (use it as `ownerJid` in the config) |
 | `!status` | Show connection status and uptime |
 | `!help` | Show public commands |
 | `?rules` | Show the group rules set by an admin |
@@ -81,6 +84,7 @@ All data stored in `./data/`:
 - `custom_commands.json` — Per-group custom commands
 - `stats.json` — Moderation counters
 - `nonadmin.json` — Last "make me admin" request per group
+- `groups.json` — Approved, pending and blocked groups (Web UI approval)
 
 Writes are atomic (temp file + rename) and coalesced, and are flushed on shutdown.
 
@@ -90,6 +94,59 @@ Set `LOG_LEVEL` (default `info`) to change log verbosity.
 
 `warnDecayDays` and `rules` can be set with `?set-warndecay` / `?set-rules`,
 via the config generator on the documentation site, or with `?import`.
+
+On first run a `wa-bot.config.json` file is created in the project root (it is
+gitignored). Long random API keys are generated automatically.
+
+```json
+{
+  "ownerJid": "1234567890@s.whatsapp.net",
+  "groupApproval": { "enabled": true },
+  "webui": {
+    "enabled": false,
+    "host": "127.0.0.1",
+    "port": 3000,
+    "basePath": "/",
+    "apiKey": "<64-char hex key>"
+  },
+  "api": {
+    "enabled": false,
+    "host": "127.0.0.1",
+    "port": 3001,
+    "basePath": "/api",
+    "apiKey": "<64-char hex key>"
+  }
+}
+```
+
+- **`ownerJid`** — Send `!whoami` to the bot in a DM to get your WhatsApp ID, then paste it here. The bot will never warn, kick, ban, mute or auto-moderate this JID.
+- **`webui`** — Optional dashboard at `http://<host>:<port><basePath>/`. Log in with `webui.apiKey`. Its API lives under `<basePath>/api/...` with the same key.
+- **`api`** — Optional standalone JSON API at `http://<host>:<port><basePath>/` using `api.apiKey`. Both servers may share a host/port; requests are matched by path and key.
+- **`groupApproval`** — When enabled and Web UI or API is enabled, newly added groups stay `pending` until approved in the Web UI/API. Moderation is paused for pending groups. Rejecting a group makes the bot leave immediately, and it auto-leaves if added again later. Groups the bot was already in before the first run are approved automatically.
+
+All Web UI and API values (including ports, bind hosts, base paths, keys and
+`ownerJid`) can be edited from the Web UI or via the API. Changing server
+settings reloads the HTTP server(s) without restarting the bot process.
+
+### API authentication
+
+Send the key as `X-API-Key: <key>`, `Authorization: Bearer <key>`, or `?key=<key>`.
+
+Endpoints (relative to the API base path):
+
+| Method | Path | Description |
+|--------|------|-------------|
+| `GET` | `/status` | Connection status, uptime, group count, approval mode |
+| `GET` | `/config` | Current configuration |
+| `PUT` | `/config` | Update configuration (JSON body) |
+| `GET` | `/groups` | Live + stored groups with approval status |
+| `POST` | `/groups/approve-all` | Approve all pending groups |
+| `POST` | `/groups/:jid/approve` | Approve/activate a group |
+| `POST` | `/groups/:jid/reject` | Block a group and make the bot leave |
+| `POST` | `/groups/:jid/unblock` | Remove a group from the blocked list |
+| `GET` | `/health` | Alias for `/status` |
+
+`:jid` must be URL-encoded (e.g. `12345%40g.us`).
 
 ## Development
 

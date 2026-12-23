@@ -7,6 +7,9 @@ const {
 const { Boom } = require('@hapi/boom');
 const qrcode = require('qrcode-terminal');
 const { logger } = require('./logger');
+const config = require('./config');
+const approvals = require('./approvals');
+const webui = require('./webui');
 const { fetchText } = require('./fetch');
 const { checkText, stripDiacritics } = require('./badwords');
 const { t, DEFAULT_LANG, translations } = require('./lang');
@@ -106,6 +109,122 @@ function isGroup(jid) {
 
 function getBotId(sock) {
   return sock.user?.id;
+}
+
+function isBotOwner(jid) {
+  const owner = config.getConfig().ownerJid;
+  return !!(owner && jid && sameJid(owner, jid));
+}
+
+function matchesBot(sock, jid) {
+  if (!jid) return false;
+  const botId = getBotId(sock);
+  if (botId && sameJid(jid, botId)) return true;
+  const lid = sock.user?.lid;
+  return !!(lid && sameJid(jid, lid));
+}
+
+function isApprovalEnforced() {
+  const cfg = config.getConfig();
+  return !!(cfg.groupApproval?.enabled && (cfg.webui?.enabled || cfg.api?.enabled));
+}
+
+/** Groups that are blocked or awaiting approval have moderation disabled. */
+function isGroupActive(groupJid) {
+  if (approvals.isBlocked(groupJid)) return false;
+  if (!isApprovalEnforced()) return true;
+  return approvals.isApproved(groupJid);
+}
+
+async function leaveGroup(sock, groupJid) {
+  if (!sock) return false;
+  try {
+    if (typeof sock.groupLeave === 'function') {
+      await sock.groupLeave(groupJid);
+    } else {
+      const botId = getBotId(sock) || sock.user?.lid;
+      if (!botId) return false;
+      await sock.groupParticipantsUpdate(groupJid, [botId], 'remove');
+    }
+    groupMetaCache.delete(groupJid);
+    adminCache.delete(groupJid);
+    logger.info({ group: groupJid }, 'Left group');
+    return true;
+  } catch (err) {
+    logger.error({ err, group: groupJid }, 'Failed to leave group');
+    return false;
+  }
+}
+
+/** Sync participating groups with approval state (called on connect/config change). */
+async function syncGroupApprovals(sock) {
+  if (!sock) return;
+  let groups = {};
+  try {
+    groups = await sock.groupFetchAllParticipating() || {};
+  } catch (err) {
+    logger.error({ err }, 'Failed to fetch groups for approval sync');
+    return;
+  }
+  const jids = Object.keys(groups);
+  STATUS.groupsCount = jids.length;
+  if (!approvals.isInitialized()) approvals.initializeExisting(jids);
+  const enforced = isApprovalEnforced();
+
+  for (const jid of jids) {
+    const meta = groups[jid];
+    if (approvals.isBlocked(jid)) {
+      await leaveGroup(sock, jid);
+      continue;
+    }
+    if (approvals.isApproved(jid)) continue;
+    if (enforced) approvals.addPending(jid, meta?.subject || jid);
+    else approvals.approve(jid);
+  }
+}
+
+async function listGroupsForUi() {
+  const live = new Map();
+  if (currentSock) {
+    try {
+      const groups = await currentSock.groupFetchAllParticipating();
+      for (const [jid, meta] of Object.entries(groups || {})) {
+        live.set(jid, {
+          jid,
+          subject: meta?.subject || jid,
+          size: meta?.participants?.length || 0,
+        });
+      }
+    } catch (_) {}
+  }
+  const state = approvals.getState();
+  const enforced = isApprovalEnforced();
+  const out = [];
+
+  for (const [jid, meta] of live) {
+    let status = 'approved';
+    if (approvals.isBlocked(jid)) status = 'blocked';
+    else if (approvals.isApproved(jid)) status = 'approved';
+    else status = enforced ? 'pending' : 'approved';
+    if (status === 'pending') approvals.updatePendingSubject(jid, meta.subject);
+    out.push({ ...meta, status, present: true });
+  }
+  for (const p of state.pending) {
+    if (live.has(p.jid)) continue;
+    out.push({
+      jid: p.jid,
+      subject: p.subject || p.jid,
+      size: 0,
+      status: 'pending',
+      present: false,
+      addedAt: p.addedAt,
+    });
+  }
+  for (const jid of state.blocked) {
+    if (live.has(jid)) continue;
+    out.push({ jid, subject: jid, size: 0, status: 'blocked', present: false });
+  }
+  return out;
 }
 
 async function getGroupMeta(sock, groupJid, { force = false } = {}) {
@@ -250,6 +369,7 @@ function checkCustomWords(text, groupJid) {
 }
 
 async function autoPunish(sock, groupJid, userJid, groupName) {
+  if (isBotOwner(userJid)) return false;
   const count = pruneWarnings(groupJid, userJid).length;
   const limit = getWarnLimit(groupJid);
   if (count < limit) return false;
@@ -307,6 +427,7 @@ async function notifyNonAdminGroups(sock) {
     const groups = await sock.groupFetchAllParticipating();
     STATUS.groupsCount = Object.keys(groups || {}).length;
     for (const [jid] of Object.entries(groups || {})) {
+      if (!isGroupActive(jid)) continue;
       const isAdmin = await isBotAdmin(sock, jid);
       if (isAdmin === null || isAdmin === true) continue;
       const now = Date.now();
@@ -353,6 +474,7 @@ async function connect() {
       groupMetaCache.clear();
       if (maintenanceTimer) clearInterval(maintenanceTimer);
       maintenanceTimer = setInterval(() => { notifyNonAdminGroups(sock); checkExpiredMutes(sock); pruneCaches(); }, MAINTENANCE_INTERVAL);
+      syncGroupApprovals(sock).catch((err) => logger.error({ err }, 'Approval sync failed'));
       notifyNonAdminGroups(sock);
     }
     if (connection === 'close') {
@@ -407,8 +529,24 @@ async function connect() {
     let meta = null;
     try { meta = await getGroupMeta(sock, id, { force: true }); } catch (_) {}
 
+    const botParticipant = (participants || []).find((p) => matchesBot(sock, p));
+    if ((action === 'add' || action === 'request_join') && botParticipant) {
+      if (approvals.isBlocked(id)) {
+        await leaveGroup(sock, id);
+        return;
+      }
+      if (isApprovalEnforced()) {
+        if (!approvals.isApproved(id)) approvals.addPending(id, meta?.subject || id);
+      } else if (!approvals.isApproved(id)) {
+        approvals.approve(id);
+      }
+    }
+
+    if (!isGroupActive(id)) return;
+
     if (action === 'add' || action === 'request_join') {
       for (const p of participants) {
+        if (matchesBot(sock, p)) continue;
         const canonical = meta ? canonicalParticipantJid(meta, p) : p;
         if (isBannedJid(id, p) || isBannedJid(id, canonical)) {
           try {
@@ -431,6 +569,7 @@ async function connect() {
       const goodbye = getSetting(id, 'goodbye', '');
       if (goodbye) {
         for (const p of participants) {
+          if (matchesBot(sock, p)) continue;
           if (author && sameJid(author, p)) continue;
           const canonical = meta ? canonicalParticipantJid(meta, p) : p;
           try {
@@ -443,6 +582,7 @@ async function connect() {
   });
 
   sock.ev.on('group.join-request', async ({ id, participant }) => {
+    if (!isGroupActive(id)) return;
     let canonical = participant;
     try { canonical = canonicalParticipantJid(await getGroupMeta(sock, id, { force: true }), participant); } catch (_) {}
     if (isBannedJid(id, participant) || isBannedJid(id, canonical)) {
@@ -460,6 +600,7 @@ function shutdown(signal) {
   logger.info({ signal }, 'Shutting down');
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   flushSaves();
+  try { webui.stop(); } catch (_) {}
   try { currentSock?.end?.(undefined); } catch (_) {}
   setTimeout(() => process.exit(0), 500).unref?.();
 }
@@ -476,9 +617,14 @@ function formatUptime(ms) {
   return parts.join(' ');
 }
 
-async function runPublicCommand(sock, cmd, replyJid, remoteJid) {
+async function runPublicCommand(sock, cmd, replyJid, remoteJid, sender) {
   const lang = getGroupLang(remoteJid);
   if (cmd === '!ping') { await sock.sendMessage(replyJid, { text: t(lang, 'pong') }); return true; }
+  if (cmd === '!whoami') {
+    const id = sender ? stripDevice(sender) : '';
+    await sock.sendMessage(replyJid, { text: t(lang, 'whoami')(id) });
+    return true;
+  }
   if (cmd === '!credits') { await sock.sendMessage(replyJid, { text: t(lang, 'credits') }); return true; }
   if (cmd === '!help') {
     await sock.sendMessage(replyJid, { text: t(lang, 'helpPublic') + '\n' + t(lang, 'helpPublicExtra') });
@@ -566,16 +712,19 @@ async function handleMessage(sock, msg) {
   const text = extractText(msg.message);
   if (!text) return;
   const group = isGroup(remoteJid);
+  if (group && !isGroupActive(remoteJid)) return;
   if (group) sender = await resolveSenderJid(sock, remoteJid, sender);
 
   if (group) trackMsgKey(remoteJid, msg.key);
 
   // Ignored users skip all moderation (mute/spam/profanity) but can still use commands.
   const ignored = group && isIgnored(remoteJid, sender);
-  // Admins are exempt from moderation (including auto/explicit mute enforcement).
-  const senderIsAdmin = group && !ignored ? await isSenderAdmin(sock, remoteJid, sender) : false;
+  const senderIsOwner = group && isBotOwner(sender);
+  // Admins and the configured bot owner are exempt from moderation (including mute enforcement).
+  const senderIsAdmin = group && !ignored && !senderIsOwner ? await isSenderAdmin(sock, remoteJid, sender) : false;
+  const senderExempt = senderIsOwner || senderIsAdmin;
 
-  if (group && !ignored && !senderIsAdmin && isMuted(remoteJid, sender)) {
+  if (group && !ignored && !senderExempt && isMuted(remoteJid, sender)) {
     await sock.sendMessage(remoteJid, { delete: msg.key });
     addWarning(remoteJid, sender, 'muted', 'bot');
     let groupName = 'Unknown Group';
@@ -587,11 +736,11 @@ async function handleMessage(sock, msg) {
   const cmd = text.trim();
   const replyJid = group ? remoteJid : sender;
 
-  if (await runPublicCommand(sock, cmd, replyJid, remoteJid)) return;
+  if (await runPublicCommand(sock, cmd, replyJid, remoteJid, sender)) return;
 
   if (!group) return;
 
-  if (!ignored && !senderIsAdmin && checkSpam(remoteJid, sender)) {
+  if (!ignored && !senderExempt && checkSpam(remoteJid, sender)) {
     if (!isMuted(remoteJid, sender)) {
       if (!mutedUsers.has(remoteJid)) mutedUsers.set(remoteJid, new Map());
       mutedUsers.get(remoteJid).set(sender, Date.now() + SPAM_MUTE_DURATION);
@@ -615,7 +764,7 @@ async function handleMessage(sock, msg) {
 
   if (await runAdminCommand(sock, cmd, msg, remoteJid, sender)) return;
 
-  if (ignored || senderIsAdmin) return;
+  if (ignored || senderExempt) return;
 
   let badResult = checkCustomWords(text, remoteJid);
   if (!badResult.found) badResult = checkText(text);
@@ -654,6 +803,10 @@ async function handleAdminCommand(sock, msg, cmd, groupJid, sender) {
     }
     if (sameJid(target, ownerJid)) {
       await sock.sendMessage(groupJid, { text: t(lang, 'cantOwner') });
+      continue;
+    }
+    if (isBotOwner(target)) {
+      await sock.sendMessage(groupJid, { text: t(lang, 'cantBotOwner') });
       continue;
     }
 
@@ -749,6 +902,10 @@ async function handleMuteCommand(sock, msg, cmd, groupJid, sender) {
     }
     if (sameJid(target, ownerJid)) {
       await sock.sendMessage(groupJid, { text: t(lang, 'cantOwner') });
+      continue;
+    }
+    if (isBotOwner(target)) {
+      await sock.sendMessage(groupJid, { text: t(lang, 'cantBotOwner'), mentions: [target] });
       continue;
     }
     const participant = meta?.participants?.find((p) => isParticipantMatch(p, target));
@@ -1107,7 +1264,7 @@ async function runCustomCommand(sock, cmd, msg, remoteJid, sender) {
       } else if (step.type === 'command') {
         const cmdStr = renderTemplate(step.command || '', ctx).trim();
         if (cmdStr.startsWith('!') || cmdStr === '?rules') {
-          await runPublicCommand(sock, cmdStr, replyJid, remoteJid);
+          await runPublicCommand(sock, cmdStr, replyJid, remoteJid, sender);
         } else if (cmdStr.startsWith('?') && await isBotAdmin(sock, remoteJid)) {
           await runAdminCommand(sock, cmdStr, msg, remoteJid, sender);
         }
@@ -1133,5 +1290,21 @@ loadNonAdminNotified();
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('unhandledRejection', (err) => { logger.error({ err }, 'Unhandled rejection'); });
+
+webui.start({
+  getStatus: () => ({
+    connected: STATUS.connected,
+    uptimeMs: Date.now() - STATUS.startTime,
+    groupsCount: STATUS.groupsCount,
+    ownerJid: config.getConfig().ownerJid,
+  }),
+  listGroups: listGroupsForUi,
+  leaveGroup: (jid) => leaveGroup(currentSock, jid),
+  onConfigChanged: () => {
+    if (currentSock) {
+      syncGroupApprovals(currentSock).catch((err) => logger.error({ err }, 'Approval sync failed'));
+    }
+  },
+});
 
 connect().catch((err) => { logger.error(err, 'Fatal startup error'); process.exit(1); });
