@@ -19,13 +19,13 @@ function defaultConfig() {
     webui: {
       enabled: false,
       host: '127.0.0.1',
-      port: 3000,
+      port: 3210,
       basePath: '/',
     },
     api: {
       enabled: false,
       host: '127.0.0.1',
-      port: 3001,
+      port: 3211,
       basePath: '/api',
     },
   };

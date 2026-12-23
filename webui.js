@@ -239,16 +239,33 @@ async function handleRequest(entry, req, res) {
   sendJson(res, 404, { error: 'not found' });
 }
 
+let reloadSeq = 0;
+
 function stop() {
-  for (const server of servers) {
-    try { server.close(); } catch (_) {}
-    try { server.closeAllConnections?.(); } catch (_) {}
-  }
+  const list = servers;
   servers = [];
+  if (!list.length) return Promise.resolve();
+  return Promise.all(list.map((server) => new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      resolve();
+    };
+    try {
+      server.close(finish);
+      server.closeAllConnections?.();
+    } catch (_) {
+      finish();
+    }
+    setTimeout(finish, 500).unref?.();
+  })));
 }
 
-function reload() {
-  stop();
+async function reload() {
+  const seq = ++reloadSeq;
+  await stop();
+  if (seq !== reloadSeq) return;
   configModule.reloadKeys();
   const cfg = configModule.getConfig();
   const keys = configModule.getKeys();
@@ -282,7 +299,11 @@ function reload() {
       });
     });
     server.on('error', (err) => {
-      logger.error({ err, host: entry.host, port: entry.port }, 'Web/API server error');
+      const detail = err?.code || err?.message || String(err);
+      const hint = err?.code === 'EADDRINUSE'
+        ? ` — port ${entry.port} is already in use on ${entry.host}; change webui/api port in wa-bot.config.json`
+        : '';
+      logger.error(`Web/API server error on ${entry.host}:${entry.port}: ${detail}${hint}`);
     });
     server.listen(entry.port, entry.host, () => {
       logger.info(
